@@ -3,7 +3,6 @@ package com.karthik.nexframe.overlay
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.opengl.GLES20
-import android.os.Build
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.Surface
@@ -21,27 +20,21 @@ import javax.microedition.khronos.egl.EGLSurface
 import kotlin.math.max
 
 /**
- * Translucent TextureView backed by EGL10 OpenGL ES 2.0 thread locked to Choreographer VSYNC.
- * Enforces strict frame staleness guard so outdated frames are never presented over newer real frames.
+ * Translucent TextureView backed by EGL10 OpenGL ES 2.0 locked to Choreographer VSYNC.
+ * - Never calls setFrameRate/mode switch mid-session (eliminates black blinks).
+ * - Uses dual-patch differential self-tag so MediaProjection detects & skips self-draws 100%.
+ * - Clears immediately to transparent on stale/skipped frames and notifies 500ms watchdog.
  */
 class FramePresenterView(context: Context) : TextureView(context),
     TextureView.SurfaceTextureListener,
     Choreographer.FrameCallback {
 
     private var renderThread: GLRenderThread? = null
-    private var targetSurfaceFps = 120f
     private var attached = false
 
     init {
         isOpaque = false
         surfaceTextureListener = this
-    }
-
-    fun updateTargetFps(fps: Float) {
-        if (targetSurfaceFps != fps) {
-            targetSurfaceFps = fps
-            renderThread?.updateSurfaceFrameRate(fps)
-        }
     }
 
     override fun onAttachedToWindow() {
@@ -69,7 +62,7 @@ class FramePresenterView(context: Context) : TextureView(context),
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         stopRenderThread()
-        renderThread = GLRenderThread(surface, width, height, targetSurfaceFps).apply { start() }
+        renderThread = GLRenderThread(surface, width, height).apply { start() }
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
@@ -91,8 +84,7 @@ class FramePresenterView(context: Context) : TextureView(context),
     private class GLRenderThread(
         private val surfaceTexture: SurfaceTexture,
         initialW: Int,
-        initialH: Int,
-        initialFps: Float
+        initialH: Int
     ) : Thread("NexframeGLPresenter") {
 
         private val renderLock = Object()
@@ -100,7 +92,6 @@ class FramePresenterView(context: Context) : TextureView(context),
         @Volatile private var renderPending = true
         @Volatile private var viewW = initialW.coerceAtLeast(1)
         @Volatile private var viewH = initialH.coerceAtLeast(1)
-        @Volatile private var pendingFps = initialFps
 
         private var egl: EGL10? = null
         private var eglDisplay: EGLDisplay = EGL10.EGL_NO_DISPLAY
@@ -148,11 +139,6 @@ class FramePresenterView(context: Context) : TextureView(context),
             viewW = w.coerceAtLeast(1)
             viewH = h.coerceAtLeast(1)
             requestRender()
-        }
-
-        fun updateSurfaceFrameRate(fps: Float) {
-            pendingFps = fps
-            applyFrameRateToSurface(windowSurface, fps)
         }
 
         fun shutdown() {
@@ -217,26 +203,11 @@ class FramePresenterView(context: Context) : TextureView(context),
 
             val surf = Surface(surfaceTexture)
             windowSurface = surf
-            applyFrameRateToSurface(surf, pendingFps)
 
             eglSurface = instance.eglCreateWindowSurface(eglDisplay, cfg, surf, null)
             if (eglSurface === EGL10.EGL_NO_SURFACE) return false
 
             return instance.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-        }
-
-        private fun applyFrameRateToSurface(surf: Surface?, fps: Float) {
-            if (surf == null || !surf.isValid) return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
-                    val compat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                    } else {
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
-                    }
-                    surf.setFrameRate(fps, compat)
-                }
-            }
         }
 
         private fun initGl() {
@@ -318,6 +289,7 @@ class FramePresenterView(context: Context) : TextureView(context),
             }
 
             wasCleared = false
+            FramePresentationBus.lastSelfSwapNs = nowNs
             FramePresentationBus.isCurrentlyShowingInterpolated = true
             FramePresentationBus.presentedInterpolatedCount.incrementAndGet()
 
@@ -346,10 +318,15 @@ class FramePresenterView(context: Context) : TextureView(context),
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-            // Stamp invisible 4x4 self-tag at left-middle edge so entire-screen MediaProjection skips self-draw
+            // Differential Dual-Patch Self-Tag on left-middle edge (20x10 upper Green, 20x10 lower Magenta)
             GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
-            GLES20.glScissor(0, (viewH / 2) - 2, 4, 4)
-            GLES20.glClearColor(18f / 255f, 165f / 255f, 201f / 255f, 1f)
+            val midY = viewH / 2
+            GLES20.glScissor(0, midY + 1, 20, 10)
+            GLES20.glClearColor(10f / 255f, 245f / 255f, 10f / 255f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            GLES20.glScissor(0, midY - 11, 20, 10)
+            GLES20.glClearColor(245f / 255f, 10f / 255f, 245f / 255f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             return true

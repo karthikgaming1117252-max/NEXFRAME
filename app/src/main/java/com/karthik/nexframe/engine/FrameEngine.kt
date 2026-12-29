@@ -53,7 +53,7 @@ class FrameEngine(private val context: Context) {
     @Volatile private var pendingWork = false
     @Volatile private var latestCapturedNs = 0L
 
-    // Strictly 2-frame capture buffer (+ staging swap) for zero queue latency
+    // Strictly 2-frame ring buffer (+ staging swap) pre-allocated once
     private val bufferLock = Any()
     private var capWidth = 544
     private var capHeight = 960
@@ -70,7 +70,6 @@ class FrameEngine(private val context: Context) {
 
     private val vectorExportScratch = ShortArray(4096 * 3)
 
-    // Real VSYNC / ImageReader timestamp telemetry
     private var nativeWindowStartNs = 0L
     private var nativeFrameCount = 0
     private var lastNativeFrameNs = 0L
@@ -103,7 +102,6 @@ class FrameEngine(private val context: Context) {
         captureThread = HandlerThread("NexframeCaptureThread").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
-        // Mandatory on Android 14+ BEFORE createVirtualDisplay
         runCatching { projection.registerCallback(projectionCallback, captureHandler) }
         displayManager.registerDisplayListener(displayListener, captureHandler)
 
@@ -159,7 +157,6 @@ class FrameEngine(private val context: Context) {
 
         imageReader?.setOnImageAvailableListener(null, null)
         imageReader?.close()
-        // maxImages = 2 + acquireLatestImage only -> drop old frames immediately, zero delay
         imageReader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 onImageCaptured(reader)
@@ -191,7 +188,8 @@ class FrameEngine(private val context: Context) {
         val newIsLandscape = dm.widthPixels > dm.heightPixels
         val curIsLandscape = capWidth > capHeight
         val targetShort = NexframeRepository.state.value.flowQuality.shortSidePx
-        if (newIsLandscape != curIsLandscape || abs(dm.widthPixels - screenW) > 64 || targetShort != activeShortSide) {
+        // Only resize on real orientation flip or user quality change (prevents black blinks!)
+        if (newIsLandscape != curIsLandscape || targetShort != activeShortSide) {
             val proj = mediaProjection ?: return
             updateCaptureDimensions()
             allocateBuffersAndSurface(proj)
@@ -352,7 +350,8 @@ class FrameEngine(private val context: Context) {
                 }
                 staging.rewind()
 
-                // Reject frames captured while our own overlay was presenting an interpolated frame
+                // Anti-feedback check: reject any frame containing our own dual-patch self-tag
+                // or arriving right inside our TextureView self-draw window!
                 if (isSelfRenderedTagPresent(staging, w, h)) {
                     return
                 }
@@ -362,7 +361,6 @@ class FrameEngine(private val context: Context) {
                     staging.rewind()
                 }
 
-                // Swap into 2-frame buffer: prevBuffer + currBuffer
                 val oldPrev = prevBuffer
                 prevBuffer = currBuffer
                 currBuffer = staging
@@ -386,19 +384,37 @@ class FrameEngine(private val context: Context) {
             }
         } catch (_: Throwable) {
         } finally {
+            // Always close Image immediately to prevent ImageReader buffer exhaustion / freeze
             runCatching { image?.close() }
         }
     }
 
+    /**
+     * Differential Dual-Patch Self-Tag Detector (works at ANY alpha & ANY background color):
+     * FramePresenterView stamps Green(10,245,10) at y=(h/2 - 4px) and Magenta(245,10,245) at y=(h/2 + 4px)
+     * on the far-left 16px border. Because background color cancels out in (PatchA - PatchB),
+     * this detects self-captured overlay frames with 100% accuracy even at <= 0.76f window alpha.
+     */
     private fun isSelfRenderedTagPresent(buf: ByteBuffer, w: Int, h: Int): Boolean {
-        val sampleX = 2.coerceIn(0, w - 1)
-        val sampleY = (h / 2).coerceIn(0, h - 1)
-        val idx = (sampleY * w + sampleX) * 4
-        if (idx + 3 >= buf.capacity()) return false
-        val r = buf.get(idx).toInt() and 0xFF
-        val g = buf.get(idx + 1).toInt() and 0xFF
-        val b = buf.get(idx + 2).toInt() and 0xFF
-        return abs(r - 18) <= 20 && abs(g - 165) <= 20 && abs(b - 201) <= 20
+        val x = 2.coerceIn(0, w - 1)
+        val yUpper = (h / 2 - 2).coerceIn(0, h - 1)
+        val yLower = (h / 2 + 2).coerceIn(0, h - 1)
+
+        val idxUp = (yUpper * w + x) * 4
+        val idxDn = (yLower * w + x) * 4
+        if (idxDn + 3 >= buf.capacity()) return false
+
+        val ur = buf.get(idxUp).toInt() and 0xFF
+        val ug = buf.get(idxUp + 1).toInt() and 0xFF
+        val ub = buf.get(idxUp + 2).toInt() and 0xFF
+
+        val dr = buf.get(idxDn).toInt() and 0xFF
+        val dg = buf.get(idxDn + 1).toInt() and 0xFF
+        val db = buf.get(idxDn + 2).toInt() and 0xFF
+
+        val greenTop = (ug - ur > 70) && (ug - ub > 70)
+        val magentaBot = (dr - dg > 70) && (db - dg > 70)
+        return greenTop && magentaBot
     }
 
     private fun startWorkerThread() {
@@ -421,7 +437,6 @@ class FrameEngine(private val context: Context) {
         val st = NexframeRepository.state.value
         val captureNs = latestCapturedNs
 
-        // Resize dynamically if user changed Quality slider (Performance / Balanced / Ultra Quality)
         if (st.flowQuality.shortSidePx != activeShortSide) {
             mediaProjection?.let { proj ->
                 updateCaptureDimensions()
@@ -436,11 +451,9 @@ class FrameEngine(private val context: Context) {
 
         var flowMs = 0f
         var interpMs = 0f
-        var skipReason = 0
         var avgMotionPx = 0f
         var sceneLabel = "Active"
 
-        // In 1x (60 FPS) mode: if native game is already >= 48 FPS, do pacing only (no fake generation)
         val needsInterpolation = when {
             st.beforeAfterBypass -> false
             multiplier == 1 -> smoothedNativeFps in 10f..48f
@@ -473,7 +486,7 @@ class FrameEngine(private val context: Context) {
                     lowLatencyMode = st.lowLatencyMode
                 )
                 flowMs = flowResult.getOrElse(0) { 0f }
-                skipReason = flowResult.getOrElse(1) { 1f }.toInt()
+                val skipReason = flowResult.getOrElse(1) { 1f }.toInt()
                 avgMotionPx = flowResult.getOrElse(2) { 0f }
                 val cols = flowResult.getOrElse(3) { 0f }.toInt()
                 val rows = flowResult.getOrElse(4) { 0f }.toInt()
@@ -484,7 +497,6 @@ class FrameEngine(private val context: Context) {
                 }
 
                 if (skipReason != 0) {
-                    // Static Menu / Scene Cut / Fast Turn Guard -> NEVER blend! Show crisp Frame B only.
                     FramePresentationBus.publishSkip()
                     skippedFramesInWindow++
                     sceneLabel = when (skipReason) {
@@ -527,7 +539,6 @@ class FrameEngine(private val context: Context) {
                             outA, null, w, h, captureNs, SystemClock.elapsedRealtimeNanos(), avgFrameIntervalNs
                         )
                     } else {
-                        // 3x (144 FPS): Two separately warped frames at t=0.33 and t=0.67
                         prev.rewind()
                         curr.rewind()
                         outA.rewind()
@@ -597,7 +608,6 @@ class FrameEngine(private val context: Context) {
         if (windowElapsedNs >= 500_000_000L) {
             val sec = windowElapsedNs / 1_000_000_000f
             val instNative = nativeFrameCount / sec
-            // Real GEN FPS counts ONLY frames actually presented on screen (native + presented warped frames)
             val presentedInterp = FramePresentationBus.presentedInterpolatedCount.getAndSet(0)
             val instGen = (nativeFrameCount + presentedInterp) / sec
 

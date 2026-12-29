@@ -105,6 +105,7 @@ class FrameEngineService : Service() {
             }
             ACTION_STOP_ENGINE -> {
                 frameEngine?.stop()
+                OverlayService.stop(this)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }

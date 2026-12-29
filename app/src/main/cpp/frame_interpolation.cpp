@@ -67,16 +67,96 @@ static inline void sampleBilinearRgba(
     outB = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) >> 8;
 }
 
-static inline void sampleMotionVectorBilinear(
+/**
+ * Forward-projects (splats) motion vectors from Frame B (t=1) to the intermediate time t=alpha.
+ * This ensures a moving character (e.g. x=100 in A -> x=120 in B) is actually warped at x=110
+ * instead of disappearing or splitting! Also records prevOccupied & currArriving for occlusion direction.
+ */
+static void splatVectorsToMidTime(
     const std::vector<MotionVector>& vectors,
+    int cols,
+    int rows,
+    float alpha,
+    int bgDx,
+    int bgDy,
+    PyramidBuffers& buf
+) {
+    const size_t gridCount = static_cast<size_t>(cols) * static_cast<size_t>(rows);
+    buf.midVectors.assign(gridCount, MotionVector{
+        static_cast<int16_t>(bgDx),
+        static_cast<int16_t>(bgDy),
+        0,
+        1,
+        0
+    });
+    buf.prevOccupied.assign(gridCount, 0);
+    buf.currArriving.assign(gridCount, 0);
+
+    for (int by = 0; by < rows; ++by) {
+        for (int bx = 0; bx < cols; ++bx) {
+            const MotionVector& mv = vectors[by * cols + bx];
+            if (mv.confidence == 0) {
+                buf.midVectors[by * cols + bx].confidence = 0;
+                continue;
+            }
+            if (mv.confidence == 2) {
+                // Static block: keep static lock at (bx, by)
+                buf.midVectors[by * cols + bx] = mv;
+                continue;
+            }
+
+            // Relative foreground motion compared to global background camera pan
+            const int relMag = std::abs(mv.dx - bgDx) + std::abs(mv.dy - bgDy);
+            const bool isForeground = (relMag >= 3);
+
+            if (isForeground) {
+                // Mark source in Frame A (where object left) and dest in Frame B (where object arrives)
+                int prevBx = std::clamp(bx - static_cast<int>(std::round(mv.dx / 16.0f)), 0, cols - 1);
+                int prevBy = std::clamp(by - static_cast<int>(std::round(mv.dy / 16.0f)), 0, rows - 1);
+                buf.prevOccupied[prevBy * cols + prevBx] = 1;
+                buf.currArriving[by * cols + bx] = 1;
+            }
+
+            // Target block in intermediate frame t = alpha:
+            // Object is at bx in Frame B (t=1), was at bx - mv.dx/16 in Frame A (t=0).
+            // At time alpha, it is at bx - (1 - alpha) * mv.dx/16.
+            const float midFbx = static_cast<float>(bx) - (1.0f - alpha) * (static_cast<float>(mv.dx) / 16.0f);
+            const float midFby = static_cast<float>(by) - (1.0f - alpha) * (static_cast<float>(mv.dy) / 16.0f);
+            int mbx = std::clamp(static_cast<int>(std::round(midFbx)), 0, cols - 1);
+            int mby = std::clamp(static_cast<int>(std::round(midFby)), 0, rows - 1);
+
+            MotionVector& dst = buf.midVectors[mby * cols + mbx];
+            const int dstRelMag = std::abs(dst.dx - bgDx) + std::abs(dst.dy - bgDy);
+            // Foreground moving objects always win over background when splatting onto mid-frame
+            if (relMag >= dstRelMag || dst.confidence == 0) {
+                dst = mv;
+            }
+        }
+    }
+}
+
+static inline void sampleMidVectorBilinear(
+    const std::vector<MotionVector>& midVectors,
     int cols,
     int rows,
     int x,
     int y,
     float& outDx,
     float& outDy,
-    bool& outOccluded
+    bool& outOccluded,
+    bool& outStatic
 ) {
+    int cbx = std::clamp(x / 16, 0, cols - 1);
+    int cby = std::clamp(y / 16, 0, rows - 1);
+    const MotionVector& center = midVectors[cby * cols + cbx];
+    outOccluded = (center.confidence == 0);
+    outStatic = (center.confidence == 2);
+    if (outStatic) {
+        outDx = 0.0f;
+        outDy = 0.0f;
+        return;
+    }
+
     float gx = clampF((static_cast<float>(x) - 8.0f) / 16.0f, 0.0f, static_cast<float>(cols - 1));
     float gy = clampF((static_cast<float>(y) - 8.0f) / 16.0f, 0.0f, static_cast<float>(rows - 1));
 
@@ -85,21 +165,10 @@ static inline void sampleMotionVectorBilinear(
     int bx1 = std::min(bx0 + 1, cols - 1);
     int by1 = std::min(by0 + 1, rows - 1);
 
-    const MotionVector& v00 = vectors[by0 * cols + bx0];
-    const MotionVector& v10 = vectors[by0 * cols + bx1];
-    const MotionVector& v01 = vectors[by1 * cols + bx0];
-    const MotionVector& v11 = vectors[by1 * cols + bx1];
-
-    // If center block is occluded/low-confidence, flag occlusion cleanly
-    int cbx = std::clamp(x / 16, 0, cols - 1);
-    int cby = std::clamp(y / 16, 0, rows - 1);
-    const MotionVector& center = vectors[cby * cols + cbx];
-    outOccluded = (center.confidence == 0);
-    if (center.confidence == 2) {
-        outDx = 0.0f;
-        outDy = 0.0f;
-        return;
-    }
+    const MotionVector& v00 = midVectors[by0 * cols + bx0];
+    const MotionVector& v10 = midVectors[by0 * cols + bx1];
+    const MotionVector& v01 = midVectors[by1 * cols + bx0];
+    const MotionVector& v11 = midVectors[by1 * cols + bx1];
 
     float wx = gx - bx0;
     float wy = gy - by0;
@@ -135,18 +204,20 @@ void warpAndInterpolateFrame(
         return;
     }
 
+    // Project motion field to intermediate time t = alpha
+    splatVectorsToMidTime(buf.vectors, cols, rows, alpha, buf.bgDx, buf.bgDy, buf);
+
     const size_t totalBytes = static_cast<size_t>(height) * static_cast<size_t>(strideBytes);
     buf.hudMask.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0);
     buf.warpScratch.resize(totalBytes);
 
-    // Tighter occlusion consistency threshold for higher Ghosting Protection
-    const int consistencyThresh = (ghostProtectionLevel == 2) ? 24 : ((ghostProtectionLevel == 1) ? 34 : 48);
+    const int consistencyThresh = (ghostProtectionLevel == 2) ? 20 : ((ghostProtectionLevel == 1) ? 28 : 40);
 
     const int tintR = (proofColorRgb >> 16) & 0xFF;
     const int tintG = (proofColorRgb >> 8) & 0xFF;
     const int tintB = proofColorRgb & 0xFF;
 
-    // Pass 1: Motion-Compensated Warping + Static HUD Mask + Occlusion Winner-Take-All (NO 50/50 alpha blend)
+    // Pass 1: Bidirectional Motion-Compensated Pixel Warping + Static HUD Guard + Disocclusion Selection
     parallelForRows(height, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             const uint8_t* prevRow = prevRgba + y * strideBytes;
@@ -155,11 +226,12 @@ void warpAndInterpolateFrame(
             uint8_t* dstRow = buf.warpScratch.data() + y * strideBytes;
             uint8_t* maskRow = buf.hudMask.data() + y * width;
 
+            const int cby = std::clamp(y / 16, 0, rows - 1);
+
             for (int x = 0; x < width; ++x) {
                 const uint8_t* pA0 = prevRow + x * 4;
                 const uint8_t* pB0 = currRow + x * 4;
 
-                // Measure direct frame difference & local sharpness for Static HUD / UI / Text detection
                 const int rawDiff = std::abs(static_cast<int>(pA0[0]) - static_cast<int>(pB0[0]))
                                   + std::abs(static_cast<int>(pA0[1]) - static_cast<int>(pB0[1]))
                                   + std::abs(static_cast<int>(pA0[2]) - static_cast<int>(pB0[2]));
@@ -174,18 +246,18 @@ void warpAndInterpolateFrame(
                 float vx = 0.0f;
                 float vy = 0.0f;
                 bool blockOccluded = false;
-                sampleMotionVectorBilinear(buf.vectors, cols, rows, x, y, vx, vy, blockOccluded);
+                bool blockStatic = false;
+                sampleMidVectorBilinear(buf.midVectors, cols, rows, x, y, vx, vy, blockOccluded, blockStatic);
 
                 const float vecMag = std::abs(vx) + std::abs(vy);
 
-                // STATIC HUD / TEXT / UI PROTECTION:
-                // If pixel did not move between A & B while neighboring world moved, or it's crisp static text/corner UI,
-                // copy ONLY from newest Frame B directly — zero warp, zero blend!
-                const bool isStaticHudOrBg = (rawDiff <= 18 && vecMag > 2.5f)
-                                          || (rawDiff <= 14 && edge >= 36)
-                                          || (vecMag < 0.75f && rawDiff <= 22);
+                // STATIC HUD / TEXT / MINIMAP / JOYSTICK / CORNER BUTTON PROTECTION:
+                // Copy ONLY directly from newest Frame B — never warped, never blended!
+                const bool isStaticHudOrUi = (rawDiff <= 18 && vecMag > 2.0f)
+                                          || (rawDiff <= 15 && edge >= 30)
+                                          || (blockStatic && rawDiff <= 22);
 
-                if (isStaticHudOrBg) {
+                if (isStaticHudOrUi) {
                     maskRow[x] = 1;
                     dstRow[x * 4 + 0] = pB0[0];
                     dstRow[x * 4 + 1] = pB0[1];
@@ -194,7 +266,6 @@ void warpAndInterpolateFrame(
                     continue;
                 }
 
-                // Occluded block -> take newest Frame B only (never blend old Frame A ghost)
                 if (blockOccluded) {
                     maskRow[x] = 1;
                     dstRow[x * 4 + 0] = pB0[0];
@@ -204,15 +275,11 @@ void warpAndInterpolateFrame(
                     continue;
                 }
 
-                // Motion-compensated warp coordinates:
-                // Warp Frame A forward by +alpha*V (lookup at x - alpha*V)
-                // Warp Frame B backward by -(1-alpha)*V (lookup at x + (1-alpha)*V)
                 const float ax = static_cast<float>(x) - alpha * vx;
                 const float ay = static_cast<float>(y) - alpha * vy;
                 const float bx = static_cast<float>(x) + (1.0f - alpha) * vx;
                 const float by = static_cast<float>(y) + (1.0f - alpha) * vy;
 
-                // Bounds check for camera pan borders (hole -> take Frame B, never Frame A)
                 if (ax < 0.0f || ax >= static_cast<float>(width - 1) ||
                     ay < 0.0f || ay >= static_cast<float>(height - 1) ||
                     bx < 0.0f || bx >= static_cast<float>(width - 1) ||
@@ -228,24 +295,31 @@ void warpAndInterpolateFrame(
                 sampleBilinearRgba(prevRgba, width, height, strideBytes, ax, ay, aR, aG, aB);
                 sampleBilinearRgba(currRgba, width, height, strideBytes, bx, by, bR, bG, bB);
 
-                // Occlusion consistency check between warped A and warped B
                 const int warpErr = std::abs(aR - bR) + std::abs(aG - bG) + std::abs(aB - bB);
 
                 int outR, outG, outB;
                 if (warpErr > consistencyThresh) {
-                    // OCCLUDED PIXEL: Warped A and Warped B disagree (e.g. character moved exposing wall).
-                    // Take ONLY Frame B (newest frame), NEVER blend!
-                    outR = bR;
-                    outG = bG;
-                    outB = bB;
-                } else if (warpErr <= 18) {
-                    // Exact aligned match on same surface -> sub-pixel coherent alignment
-                    outR = (aR + bR + 1) >> 1;
-                    outG = (aG + bG + 1) >> 1;
-                    outB = (aB + bB + 1) >> 1;
+                    // OCCLUSION / DISOCCLUSION RESOLUTION (ZERO BLENDING):
+                    // If foreground object is arriving at this spot in Frame B (currArriving == 1)
+                    // and not yet there at time alpha, pick background from Frame A (aR, aG, aB).
+                    // Otherwise (foreground left behind in Frame A -> disoccluded), pick ONLY Frame B (bR, bG, bB).
+                    const int cbx = std::clamp(x / 16, 0, cols - 1);
+                    const int gridIdx = cby * cols + cbx;
+                    if (buf.currArriving[gridIdx] == 1 && buf.prevOccupied[gridIdx] == 0) {
+                        // Object arrives at (x,y) in B -> background at t=alpha is still uncovered in A!
+                        outR = aR; outG = aG; outB = aB;
+                    } else {
+                        // Newly revealed area behind moving character -> take newest Frame B only!
+                        outR = bR; outG = bG; outB = bB;
+                    }
                 } else {
-                    // Sharp single-winner pick closest to target timestamp (prevents any subpixel blur)
-                    if (alpha >= 0.5f) {
+                    // Coherent aligned match: pick single crisp sample closest to target alpha
+                    // (avoids even 1px subpixel ghost blur; only average when virtually identical <= 12)
+                    if (warpErr <= 12) {
+                        outR = (aR + bR + 1) >> 1;
+                        outG = (aG + bG + 1) >> 1;
+                        outB = (aB + bB + 1) >> 1;
+                    } else if (alpha >= 0.5f) {
                         outR = bR; outG = bG; outB = bB;
                     } else {
                         outR = aR; outG = aG; outB = aB;
@@ -260,8 +334,7 @@ void warpAndInterpolateFrame(
         }
     });
 
-    // Pass 2: Anti-Ghosting Edge Sharpening on warped game world + Light Green Proof Mode tint
-    // Static HUD pixels (hudMask == 1) are copied untouched for 100% crisp text/icons.
+    // Pass 2: Anti-Ghosting Edge Sharpening + Light Green Proof Mode
     parallelForRows(height, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             const uint8_t* srcRow = buf.warpScratch.data() + y * strideBytes;
@@ -286,14 +359,12 @@ void warpAndInterpolateFrame(
                     int avgG = (l[1] + ri[1] + u[1] + d[1]) >> 2;
                     int avgB = (l[2] + ri[2] + u[2] + d[2]) >> 2;
 
-                    // Crisp anti-blur edge restoration (~30%)
-                    r = clampU8(r + (((r - avgR) * 76) >> 8));
-                    g = clampU8(g + (((g - avgG) * 76) >> 8));
-                    b = clampU8(b + (((b - avgB) * 76) >> 8));
+                    r = clampU8(r + (((r - avgR) * 80) >> 8));
+                    g = clampU8(g + (((g - avgG) * 80) >> 8));
+                    b = clampU8(b + (((b - avgB) * 80) >> 8));
                 }
 
                 if (proofModeTint) {
-                    // Light Green Proof Mode on generated frame
                     r = (r * 190 + tintR * 66) >> 8;
                     g = (g * 190 + tintG * 66) >> 8;
                     b = (b * 190 + tintB * 66) >> 8;

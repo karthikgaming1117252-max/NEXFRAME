@@ -153,19 +153,19 @@ FlowAnalysis computeHierarchicalOpticalFlow(
         return analysis;
     }
 
-    // 1. Extract L0 luma & check global frame difference for Static Menu / Sudden Scene Cut
+    // 1. Extract L0 luma & check global frame difference for Static Menu / Popup / Scene Cut
     const float meanDiff = extractL0AndMeanDiff(
         prevRgba, currRgba, width, height, strideBytes,
         buf.l0Prev, buf.l0Curr
     );
     analysis.meanFrameDiff = meanDiff;
 
-    if (meanDiff < 0.45f) {
-        analysis.skipReason = 1; // Static menu / pause screen
+    if (meanDiff < 0.50f) {
+        analysis.skipReason = 1; // Static menu / pause screen -> skip generation
         return analysis;
     }
-    if (meanDiff > 44.0f) {
-        analysis.skipReason = 2; // Sudden full scene cut or white popup dialog
+    if (meanDiff > 36.0f) {
+        analysis.skipReason = 2; // Sudden full scene cut or white popup dialog -> skip generation
         return analysis;
     }
 
@@ -206,7 +206,6 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                 const int px2 = bx * 4;
                 const int py2 = by * 4;
 
-                // Check (0, 0) at L0 first for static HUD / static world lock
                 const uint8_t* currBlk0 = buf.l0Curr.data() + py0 * width + px0;
                 const uint32_t zeroSad0 = sad16x16(currBlk0, width, buf.l0Prev.data() + py0 * width + px0, width);
                 if (zeroSad0 <= 16u * 16u * 2u) {
@@ -214,7 +213,7 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                     continue;
                 }
 
-                // --- Level 2 Coarse Search (4x4 block at 1/4 res) ---
+                // Level 2 Coarse Search
                 const uint8_t* currBlk2 = buf.l2Curr.data() + py2 * w2 + px2;
                 int bestDx2 = 0;
                 int bestDy2 = 0;
@@ -254,7 +253,7 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                     step /= 2;
                 }
 
-                // --- Level 1 Refinement (8x8 block at 1/2 res) ---
+                // Level 1 Refinement
                 const uint8_t* currBlk1 = buf.l1Curr.data() + py1 * w1 + px1;
                 int baseDx1 = bestDx2 * 2;
                 int baseDy1 = bestDy2 * 2;
@@ -278,12 +277,12 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                     }
                 }
 
-                // --- Level 0 Fine Refinement (16x16 block at full res with NEON) ---
+                // Level 0 Fine Refinement
                 int baseDx0 = bestDx1 * 2;
                 int baseDy0 = bestDy1 * 2;
                 int bestDx0 = 0;
                 int bestDy0 = 0;
-                uint32_t bestSad0 = zeroSad0; // Start against (0,0) so static blocks stay locked
+                uint32_t bestSad0 = zeroSad0;
 
                 for (int dy = -2; dy <= 2; ++dy) {
                     for (int dx = -2; dx <= 2; ++dx) {
@@ -295,8 +294,7 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                         if (refX < 0 || refY < 0 || refX + 16 > width || refY + 16 > height) continue;
 
                         uint32_t s = sad16x16(currBlk0, width, buf.l0Prev.data() + refY * width + refX, width);
-                        // Prefer zero-motion if difference is tiny
-                        if (s + 160u < bestSad0) {
+                        if (s + 180u < bestSad0) {
                             bestSad0 = s;
                             bestDx0 = candDx;
                             bestDy0 = candDy;
@@ -308,13 +306,13 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                 mv.dx = static_cast<int16_t>(bestDx0);
                 mv.dy = static_cast<int16_t>(bestDy0);
                 mv.sad = static_cast<uint16_t>(std::min<uint32_t>(bestSad0, 65535u));
-                mv.confidence = (bestSad0 > 16u * 16u * 20u) ? 0 : ((bestDx0 == 0 && bestDy0 == 0) ? 2 : 1);
+                mv.confidence = (bestSad0 > 16u * 16u * 18u) ? 0 : ((bestDx0 == 0 && bestDy0 == 0) ? 2 : 1);
                 buf.tempVectors[by * cols + bx] = mv;
             }
         }
     });
 
-    // 4. 3x3 Spatial Median Filter + Temporal Vector Smoothing + Global Guard Stats
+    // 4. Spatial 3x3 Median Filter + Temporal Vector Smoothing + Dominant Background Flow
     std::atomic<uint64_t> totalMotionMag{0};
     std::atomic<uint32_t> movingBlocks{0};
     std::atomic<uint32_t> highSadBlocks{0};
@@ -350,7 +348,6 @@ FlowAnalysis computeHierarchicalOpticalFlow(
                 int mdx = median9(dxs);
                 int mdy = median9(dys);
 
-                // Temporal smoothing when previous vector agrees in direction
                 const MotionVector& prevMv = buf.prevVectors[idx];
                 if (prevMv.confidence == 1 && (mdx * prevMv.dx + mdy * prevMv.dy) > 0) {
                     mdx = (mdx * 3 + prevMv.dx) / 4;
@@ -376,6 +373,29 @@ FlowAnalysis computeHierarchicalOpticalFlow(
         highSadBlocks.fetch_add(localHighSad, std::memory_order_relaxed);
     });
 
+    // Compute median global background motion vector (bgDx, bgDy) across reliable blocks
+    std::vector<int> allDx;
+    std::vector<int> allDy;
+    allDx.reserve(gridCount / 4 + 1);
+    allDy.reserve(gridCount / 4 + 1);
+    for (size_t i = 0; i < gridCount; i += 4) {
+        if (buf.vectors[i].confidence != 0) {
+            allDx.push_back(buf.vectors[i].dx);
+            allDy.push_back(buf.vectors[i].dy);
+        }
+    }
+    if (!allDx.empty()) {
+        std::nth_element(allDx.begin(), allDx.begin() + allDx.size() / 2, allDx.end());
+        std::nth_element(allDy.begin(), allDy.begin() + allDy.size() / 2, allDy.end());
+        buf.bgDx = allDx[allDx.size() / 2];
+        buf.bgDy = allDy[allDy.size() / 2];
+    } else {
+        buf.bgDx = 0;
+        buf.bgDy = 0;
+    }
+    analysis.bgDx = buf.bgDx;
+    analysis.bgDy = buf.bgDy;
+
     buf.prevVectors = buf.vectors;
 
     const uint32_t mvCount = movingBlocks.load();
@@ -388,24 +408,24 @@ FlowAnalysis computeHierarchicalOpticalFlow(
     analysis.highSadRatio = hsRatio;
 
     // 5. Scene Cut / Popup / Fast Turn Skip Thresholds
-    float maxHighSadRatio = 0.26f;
-    float maxAvgMotion = 28.0f;
+    float maxHighSadRatio = 0.20f;
+    float maxAvgMotion = 24.0f;
     if (ghostProtectionLevel == 0) { // Low
-        maxHighSadRatio = 0.42f;
-        maxAvgMotion = 44.0f;
+        maxHighSadRatio = 0.34f;
+        maxAvgMotion = 38.0f;
     } else if (ghostProtectionLevel == 2) { // Ultra
-        maxHighSadRatio = 0.14f;
-        maxAvgMotion = 18.0f;
+        maxHighSadRatio = 0.11f;
+        maxAvgMotion = 16.0f;
     }
 
-    if (changedRatio < 0.01f) {
+    if (changedRatio < 0.015f) {
         analysis.skipReason = 1; // Static menu / screen
     } else if (hsRatio > maxHighSadRatio) {
-        analysis.skipReason = 2; // Popup / scene cut / unmatchable occlusion
+        analysis.skipReason = 2; // Popup / dialog / scene cut -> never ghost text!
     } else if (avgMag > maxAvgMotion) {
-        analysis.skipReason = 3; // Fast turn guard -> keep real sharp frame
+        analysis.skipReason = 3; // Fast camera turn guard -> keep real sharp frame
     } else {
-        analysis.skipReason = 0; // Clean coherent motion -> Warp!
+        analysis.skipReason = 0;
     }
 
     return analysis;

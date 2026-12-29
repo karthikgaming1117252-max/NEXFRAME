@@ -17,7 +17,7 @@ struct MotionVector {
     int16_t dx;
     int16_t dy;
     uint16_t sad;
-    uint8_t confidence; // 0 = occluded/scene-cut, 1 = reliable, 2 = static
+    uint8_t confidence; // 0 = occluded/uncertain, 1 = reliable motion, 2 = static
     uint8_t pad;
 };
 
@@ -28,6 +28,8 @@ struct FlowAnalysis {
     float meanFrameDiff = 0.0f;
     float avgMotionPx = 0.0f;
     float highSadRatio = 0.0f;
+    int bgDx = 0;
+    int bgDy = 0;
 };
 
 struct RadixConfig {
@@ -52,7 +54,6 @@ inline float clampF(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Execute row ranges across up to 4 threads cleanly
 inline void parallelForRows(int totalRows, const std::function<void(int, int)>& fn) {
     constexpr int kMaxThreads = 4;
     if (totalRows < 32) {
@@ -85,8 +86,13 @@ struct PyramidBuffers {
     std::vector<MotionVector> vectors;
     std::vector<MotionVector> prevVectors;
     std::vector<MotionVector> tempVectors;
+    std::vector<MotionVector> midVectors;     // Forward-splatted vectors at time t
+    std::vector<uint8_t> prevOccupied;        // 1 if foreground left this block in Frame A
+    std::vector<uint8_t> currArriving;        // 1 if foreground arrives at this block in Frame B
     std::vector<uint8_t> hudMask;
     std::vector<uint8_t> warpScratch;
+    int bgDx = 0;
+    int bgDy = 0;
 };
 
 FlowAnalysis computeHierarchicalOpticalFlow(
@@ -95,7 +101,7 @@ FlowAnalysis computeHierarchicalOpticalFlow(
     int width,
     int height,
     int strideBytes,
-    int ghostProtectionLevel, // 0=Low, 1=Medium, 2=Ultra
+    int ghostProtectionLevel,
     bool lowLatencyMode,
     PyramidBuffers& buf
 );

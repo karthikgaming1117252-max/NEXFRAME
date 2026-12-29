@@ -18,15 +18,14 @@ object FramePresentationBus {
     val sequenceId = AtomicLong(0L)
     @Volatile var lastFrameCapturedNs: Long = 0L
     @Volatile var lastFrameGeneratedNs: Long = 0L
+    @Volatile var lastSelfSwapNs: Long = 0L
     @Volatile var expectedFrameIntervalNs: Long = 16_666_667L
     @Volatile var lastSlotCount: Int = 1
-    @Volatile var skipCurrentFrame: Boolean = false
+    @Volatile var skipCurrentFrame: Boolean = true
     @Volatile var isCurrentlyShowingInterpolated: Boolean = false
 
-    // Real count of interpolated frames drawn on screen (read by telemetry)
     val presentedInterpolatedCount = AtomicInteger(0)
 
-    // Motion vectors for Ghosting Test Mode arrows
     private val vecLock = Any()
     private var latestVectors: ShortArray = ShortArray(0)
     private var latestVecCount: Int = 0
@@ -127,6 +126,7 @@ object FramePresentationBus {
             sequenceId.set(0L)
             lastFrameCapturedNs = 0L
             lastFrameGeneratedNs = 0L
+            lastSelfSwapNs = 0L
             skipCurrentFrame = true
             isCurrentlyShowingInterpolated = false
             presentedInterpolatedCount.set(0)
