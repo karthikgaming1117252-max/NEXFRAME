@@ -1,9 +1,7 @@
 package com.karthik.nexframe.ui.screens
 
 import android.Manifest
-import android.content.Intent
 import android.os.Build
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -37,10 +35,6 @@ fun SettingsScreen(state: NexframeUiState) {
     val scroll = rememberScrollState()
     val perms = state.permissions
 
-    val micLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { BoosterEngine.refreshPermissions(context) }
-
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { BoosterEngine.refreshPermissions(context) }
@@ -53,7 +47,7 @@ fun SettingsScreen(state: NexframeUiState) {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Developer & About Card prominently at top (never hidden at bottom)
+        // Developer & About Card prominently at top
         GlassCard(highlighted = true) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -80,38 +74,32 @@ fun SettingsScreen(state: NexframeUiState) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Rootless NDK C++ NEON/Vulkan frame interpolation, optical flow, Radix AI upscaling, real-time voice changer, and game booster engineered for Android 8 through Android 17.",
+                text = "Clean, rootless C++ NDK Optical Flow Frame Generation, OpenGL ES FPS Pacing, and RAM Cleaner built for Android 8 through Android 17.",
                 color = NexTextSecondary,
                 fontSize = 12.sp
             )
         }
 
-        // Step-by-Step Permissions Center
+        // Permissions Status
         GlassCard {
-            SectionHeader("PERMISSIONS CENTER", "Real-time system permission status")
+            SectionHeader("PERMISSIONS", "Required only for frame overlay & capture")
             Spacer(modifier = Modifier.height(8.dp))
 
             PermissionRow(
                 title = "Display Over Other Apps",
-                description = "Required for Floating Overlay Bubble, FPS HUD & Crosshair",
+                description = "Shows Frame Presenter & FPS HUD over games",
                 granted = perms.overlayGranted,
                 onAction = { BoosterEngine.openOverlayPermissionSettings(context) }
             )
             PermissionRow(
-                title = "MediaProjection Screen Capture",
-                description = "Required for real-time Frame Generation & 60/120 FPS Recording",
+                title = "Screen Capture (MediaProjection)",
+                description = "Captures frames for real-time optical flow interpolation",
                 granted = perms.mediaProjectionGranted,
                 onAction = { MediaProjectionRequestActivity.launch(context) }
             )
             PermissionRow(
-                title = "Microphone Access",
-                description = "Required for real-time Voice Changer DSP",
-                granted = perms.micGranted,
-                onAction = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
-            )
-            PermissionRow(
                 title = "Notifications",
-                description = "Required on Android 13+ for continuous Foreground Service",
+                description = "Required on Android 13+ for foreground engine stability",
                 granted = perms.notificationsGranted,
                 onAction = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -119,51 +107,26 @@ fun SettingsScreen(state: NexframeUiState) {
                     }
                 }
             )
-            PermissionRow(
-                title = "Usage Access",
-                description = "Required for Auto-Start on Game Launch detection",
-                granted = perms.usageAccessGranted,
-                onAction = { BoosterEngine.openUsageAccessSettings(context) }
-            )
-            PermissionRow(
-                title = "Do Not Disturb Policy",
-                description = "Required for DND Gaming Mode call/notification blocking",
-                granted = perms.dndAccessGranted,
-                onAction = {
-                    context.startActivity(
-                        Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                    )
-                }
-            )
         }
 
-        // Overlay Customization
+        // Minimal Overlay HUD settings
         GlassCard {
-            SectionHeader("OVERLAY CUSTOMIZATION", "Live adjustments for floating bubble & panel")
+            SectionHeader("OVERLAY HUD", "Floating FPS counter appearance")
             PremiumToggleRow(
-                title = "Show Live FPS Meter HUD",
-                subtitle = "Displays real Native & Generated FPS over games",
+                title = "Show FPS HUD Pill",
+                subtitle = "Displays NAT & GEN FPS while overlay is active",
                 checked = state.overlayFpsHudEnabled,
                 onCheckedChange = { v -> NexframeRepository.update { it.copy(overlayFpsHudEnabled = v) } }
             )
             PremiumSlider(
-                label = "Overlay Opacity",
+                label = "Bubble & HUD Opacity",
                 value = state.overlayOpacity * 100f,
-                valueRange = 20f..100f,
+                valueRange = 25f..100f,
                 valueSuffix = "%",
                 onValueChange = { v -> NexframeRepository.update { it.copy(overlayOpacity = v / 100f) } }
             )
-            PremiumSlider(
-                label = "Overlay Panel Scale",
-                value = state.overlayScale * 100f,
-                valueRange = 70f..130f,
-                valueSuffix = "%",
-                onValueChange = { v -> NexframeRepository.update { it.copy(overlayScale = v / 100f) } }
-            )
         }
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
     }
 }
 

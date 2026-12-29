@@ -12,6 +12,9 @@ object NativeBridge {
      */
     external fun nativeInit(): IntArray
 
+    /**
+     * Returns [flowElapsedMs, activeMotionBlocks]
+     */
     external fun nativeComputeFlowOnly(
         prevDirectBuffer: ByteBuffer,
         currDirectBuffer: ByteBuffer,
@@ -20,7 +23,7 @@ object NativeBridge {
         strideBytes: Int,
         blockSize: Int,
         searchRadius: Int
-    ): Float
+    ): FloatArray
 
     external fun nativeInterpolateCached(
         prevDirectBuffer: ByteBuffer,
@@ -33,61 +36,4 @@ object NativeBridge {
         proofModeTint: Boolean,
         proofColorRgb: Int
     ): Float
-
-    external fun nativeProcessFramePair(
-        prevDirectBuffer: ByteBuffer,
-        currDirectBuffer: ByteBuffer,
-        outDirectBuffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        strideBytes: Int,
-        alpha: Float,
-        blockSize: Int,
-        searchRadius: Int,
-        proofModeTint: Boolean,
-        proofColorRgb: Int,
-        aiUpscale: Boolean,
-        antiAliasing: Boolean,
-        textureBoost: Boolean,
-        colorMode: Int,
-        motionBlur: Float,
-        sharpness: Float,
-        saturation: Float,
-        contrast: Float,
-        gamma: Float,
-        eyeProtection: Float,
-        nightMode: Boolean
-    ): FloatArray
-
-    external fun nativeApplyRadixOnly(
-        frameDirectBuffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        strideBytes: Int,
-        aiUpscale: Boolean,
-        antiAliasing: Boolean,
-        textureBoost: Boolean,
-        colorMode: Int,
-        motionBlur: Float,
-        sharpness: Float,
-        saturation: Float,
-        contrast: Float,
-        gamma: Float,
-        eyeProtection: Float,
-        nightMode: Boolean
-    ): Float
-
-    external fun nativeSetVoiceConfig(
-        preset: Int,
-        pitch: Float,
-        speed: Float,
-        echo: Float,
-        bass: Float,
-        sampleRate: Int
-    )
-
-    external fun nativeProcessVoicePcm16(
-        pcmBuffer: ShortArray,
-        length: Int
-    )
 }

@@ -21,8 +21,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.karthik.nexframe.MainActivity
@@ -34,12 +32,10 @@ import com.karthik.nexframe.engine.MediaProjectionRequestActivity
 import com.karthik.nexframe.state.FpsMultiplier
 import com.karthik.nexframe.state.NexframeRepository
 import com.karthik.nexframe.state.NexframeUiState
-import com.karthik.nexframe.state.RadixColorMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -65,10 +61,7 @@ class OverlayService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, OverlayService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, OverlayService::class.java))
         }
     }
 
@@ -88,25 +81,17 @@ class OverlayService : Service() {
     private var fpsHudView: TextView? = null
     private var fpsHudParams: WindowManager.LayoutParams? = null
 
-    private var crosshairView: CrosshairView? = null
-    private var crosshairParams: WindowManager.LayoutParams? = null
-
-    private var eyeFilterView: View? = null
-    private var eyeFilterParams: WindowManager.LayoutParams? = null
-
     // Panel live widgets
     private var tvPanelEngineStatus: TextView? = null
     private var btnPanelEngineToggle: Button? = null
     private var btnPanelFps60: Button? = null
     private var btnPanelFps120: Button? = null
     private var btnPanelFps144: Button? = null
-    private var btnPanelFilter: Button? = null
-    private var btnPanelCrosshair: Button? = null
-    private var btnPanelHud: Button? = null
+    private var btnPanelPacing: Button? = null
+    private var btnPanelLowLat: Button? = null
     private var btnPanelProof: Button? = null
-    private var btnPanelRecord: Button? = null
-
-    private var lastAutoStartedPkg: String? = null
+    private var btnPanelHud: Button? = null
+    private var btnPanelRamBoost: Button? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -137,27 +122,7 @@ class OverlayService : Service() {
             }
         }
 
-        scope.launch {
-            while (true) {
-                val st = NexframeRepository.state.value
-                if (st.autoStartOnGameLaunch) {
-                    val fg = BoosterEngine.detectForegroundPackage(this@OverlayService)
-                    if (fg != null && fg != lastAutoStartedPkg && fg != packageName) {
-                        val isGame = st.installedGames.any { it.packageName == fg }
-                        if (isGame) {
-                            lastAutoStartedPkg = fg
-                            NexframeRepository.applyGameProfile(fg)
-                            if (!st.telemetry.isRunning) {
-                                MediaProjectionRequestActivity.launch(this@OverlayService)
-                            }
-                        }
-                    }
-                }
-                delay(2000L)
-            }
-        }
-
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startForegroundCompat() {
@@ -172,8 +137,8 @@ class OverlayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notif: Notification = NotificationCompat.Builder(this, NexframeApp.CHANNEL_OVERLAY)
-            .setContentTitle("NEXFRAME Overlay Ready")
-            .setContentText("Tap floating bubble over any game • CRAFTED BY K A R T H I K")
+            .setContentTitle("NEXFRAME FPS Overlay")
+            .setContentText("Frame Presenter & FPS HUD • CRAFTED BY K A R T H I K")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(pendingOpen)
             .addAction(0, "CLOSE", pendingStop)
@@ -200,7 +165,6 @@ class OverlayService : Service() {
                 wm.defaultDisplay
             }
             val modes = display?.supportedModes ?: return 0
-            // Pick highest refresh rate mode >= targetFps, or max supported refresh rate
             val best = modes.filter { it.refreshRate >= targetFps - 5 }
                 .minByOrNull { it.refreshRate }
                 ?: modes.maxByOrNull { it.refreshRate }
@@ -214,22 +178,7 @@ class OverlayService : Service() {
     private fun setupOverlays() {
         if (bubbleView != null) return
 
-        // 1. Eye Protection / Night Mode / Radix Color Tint / Brightness Lock overlay
-        eyeFilterView = View(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-        }
-        eyeFilterParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        )
-        wm.addView(eyeFilterView, eyeFilterParams)
-
-        // 2. OpenGL ES 2.0 Frame Presentation Surface (draws real interpolated frames + unlocks 120/144Hz panel)
+        // 1. Translucent TextureView OpenGL Frame Presentation Surface (zero hole-punch black screen)
         framePresenterView = FramePresenterView(this)
         framePresenterParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -246,23 +195,7 @@ class OverlayService : Service() {
         }
         wm.addView(framePresenterView, framePresenterParams)
 
-        // 3. Centered Crosshair non-touchable overlay
-        crosshairView = CrosshairView(this)
-        val chSize = dp(NexframeRepository.state.value.crosshairSizeDp)
-        crosshairParams = WindowManager.LayoutParams(
-            chSize,
-            chSize,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-        }
-        wm.addView(crosshairView, crosshairParams)
-
-        // 4. FPS Meter HUD
+        // 2. FPS Meter HUD Pill
         fpsHudView = TextView(this).apply {
             text = "NAT 0 | GEN 0 FPS"
             textSize = 11f
@@ -291,10 +224,10 @@ class OverlayService : Service() {
         }
         wm.addView(fpsHudView, fpsHudParams)
 
-        // 5. Floating Draggable Bubble
+        // 3. Draggable Floating Bubble
         val bubbleText = TextView(this).apply {
             text = "NX"
-            textSize = 14f
+            textSize = 13f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             background = GradientDrawable(
@@ -305,7 +238,7 @@ class OverlayService : Service() {
                 setStroke(dp(2f), Color.WHITE)
             }
         }
-        val bSize = dp(48f)
+        val bSize = dp(46f)
         bubbleParams = WindowManager.LayoutParams(
             bSize,
             bSize,
@@ -315,7 +248,7 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(12f)
-            y = dp(180f)
+            y = dp(160f)
         }
 
         var downX = 0f
@@ -354,7 +287,7 @@ class OverlayService : Service() {
         bubbleView = bubbleText
         wm.addView(bubbleText, bubbleParams)
 
-        // 6. Expandable Control Panel
+        // 4. Compact Control Panel (only Frame Gen, FPS Smooth, RAM Clear)
         buildControlPanel()
     }
 
@@ -367,6 +300,7 @@ class OverlayService : Service() {
                 cornerRadius = dp(18f).toFloat()
                 setStroke(dp(1.5f), 0xFF8B5CF6.toInt())
             }
+            visibility = View.GONE
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -374,7 +308,7 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "NEXFRAME OVERLAY"
+            text = "NEXFRAME"
             textSize = 14f
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -393,7 +327,7 @@ class OverlayService : Service() {
         root.addView(credit)
 
         tvPanelEngineStatus = TextView(this).apply {
-            text = "Engine: Standby • NAT 0 | GEN 0 FPS"
+            text = "Standby • NAT 0 | GEN 0 FPS"
             textSize = 12f
             setTextColor(0xFFE2E8F0.toInt())
             setPadding(0, 0, 0, dp(8f))
@@ -432,95 +366,54 @@ class OverlayService : Service() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4f), 0, dp(4f))
         }
-        btnPanelFilter = makePillButton("Filter: Off") {
-            val cur = NexframeRepository.state.value.radixColorMode
-            val next = RadixColorMode.entries[(cur.ordinal + 1) % RadixColorMode.entries.size]
-            NexframeRepository.update { it.copy(radixColorMode = next) }
+        btnPanelPacing = makePillButton("Pacing: OFF") {
+            val cur = NexframeRepository.state.value.framePacingEnabled
+            NexframeRepository.update { it.copy(framePacingEnabled = !cur) }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        btnPanelCrosshair = makePillButton("Crosshair") {
-            val cur = NexframeRepository.state.value.crosshairEnabled
-            NexframeRepository.update { it.copy(crosshairEnabled = !cur) }
+        btnPanelLowLat = makePillButton("Low Lat: OFF") {
+            val cur = NexframeRepository.state.value.lowLatencyMode
+            NexframeRepository.update { it.copy(lowLatencyMode = !cur) }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        row1.addView(btnPanelFilter)
-        row1.addView(btnPanelCrosshair)
+        row1.addView(btnPanelPacing)
+        row1.addView(btnPanelLowLat)
         root.addView(row1)
 
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4f), 0, dp(4f))
+            setPadding(0, dp(4f), 0, dp(6f))
         }
-        btnPanelHud = makePillButton("FPS HUD") {
-            val cur = NexframeRepository.state.value.overlayFpsHudEnabled
-            NexframeRepository.update { it.copy(overlayFpsHudEnabled = !cur) }
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        btnPanelProof = makePillButton("Proof Tint") {
+        btnPanelProof = makePillButton("Proof: OFF") {
             val cur = NexframeRepository.state.value.proofModeEnabled
             NexframeRepository.update { it.copy(proofModeEnabled = !cur) }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        row2.addView(btnPanelHud)
+        btnPanelHud = makePillButton("HUD: ON") {
+            val cur = NexframeRepository.state.value.overlayFpsHudEnabled
+            NexframeRepository.update { it.copy(overlayFpsHudEnabled = !cur) }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
         row2.addView(btnPanelProof)
+        row2.addView(btnPanelHud)
         root.addView(row2)
 
-        val row3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4f), 0, dp(6f))
+        btnPanelRamBoost = makePillButton("CLEAR RAM NOW") {
+            scope.launch {
+                val freed = BoosterEngine.clearRam(this@OverlayService)
+                btnPanelRamBoost?.text = "RAM CLEARED (+${freed} MB)"
+            }
         }
-        val btnShot = makePillButton("Screenshot") {
-            FrameEngineService.takeScreenshot(this)
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        btnPanelRecord = makePillButton("Record") {
-            FrameEngineService.toggleRecording(this)
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-        row3.addView(btnShot)
-        row3.addView(btnPanelRecord)
-        root.addView(row3)
+        root.addView(btnPanelRamBoost)
 
-        root.addView(makeLabel("Overlay Opacity"))
-        root.addView(SeekBar(this).apply {
-            max = 80
-            progress = ((NexframeRepository.state.value.overlayOpacity - 0.2f) * 100f).roundToInt().coerceIn(0, 80)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) NexframeRepository.update { it.copy(overlayOpacity = 0.2f + p / 100f) }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        root.addView(makeLabel("Overlay Size"))
-        root.addView(SeekBar(this).apply {
-            max = 60
-            progress = ((NexframeRepository.state.value.overlayScale - 0.7f) * 100f).roundToInt().coerceIn(0, 60)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) NexframeRepository.update { it.copy(overlayScale = 0.7f + p / 100f) }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        root.addView(makeLabel("Eye Filter / Dim"))
-        root.addView(SeekBar(this).apply {
-            max = 100
-            progress = NexframeRepository.state.value.eyeProtectionLevel.roundToInt()
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) NexframeRepository.update { it.copy(eyeProtectionLevel = p.toFloat()) }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        val scroll = ScrollView(this).apply {
-            addView(root)
-            visibility = View.GONE
+        val closeOverlayBtn = makePillButton("CLOSE OVERLAY") {
+            stop(this)
+        }.apply {
+            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(6f)
+            layoutParams = lp
         }
-        panelView = scroll
+        root.addView(closeOverlayBtn)
+
+        panelView = root
         panelParams = WindowManager.LayoutParams(
-            dp(290f),
+            dp(270f),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -528,14 +421,7 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.CENTER
         }
-        wm.addView(scroll, panelParams)
-    }
-
-    private fun makeLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 11f
-        setTextColor(0xFF94A3B8.toInt())
-        setPadding(0, dp(4f), 0, 0)
+        wm.addView(root, panelParams)
     }
 
     private fun makePillButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
@@ -564,10 +450,7 @@ class OverlayService : Service() {
     private fun updateLiveOverlays(st: NexframeUiState) {
         bubbleView?.alpha = st.overlayOpacity
         panelView?.alpha = st.overlayOpacity
-        panelView?.scaleX = st.overlayScale
-        panelView?.scaleY = st.overlayScale
 
-        // Unlock display refresh rate (120Hz / 144Hz) + Surface frame rate
         framePresenterView?.updateTargetFps(st.fpsMultiplier.targetFps.toFloat())
         framePresenterParams?.let { fp ->
             val bestMode = findBestRefreshModeId(st.fpsMultiplier.targetFps)
@@ -577,23 +460,6 @@ class OverlayService : Service() {
             }
         }
 
-        // Brightness Lock + Eye Protection + Night Mode + Radix Ambient Color Filter
-        eyeFilterParams?.let { p ->
-            p.screenBrightness = if (st.brightnessLockEnabled) 1.0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            val eyeAlpha = ((st.eyeProtectionLevel / 100f) * 95f).roundToInt() + (if (st.nightModeEnabled) 55 else 0)
-            val filterColor = when {
-                eyeAlpha > 5 -> Color.argb(eyeAlpha.coerceIn(0, 160), 255, 165, 60)
-                st.radixColorMode == RadixColorMode.VIVID -> Color.argb(18, 139, 92, 246)
-                st.radixColorMode == RadixColorMode.COLORFUL -> Color.argb(18, 6, 182, 212)
-                st.radixColorMode == RadixColorMode.AMOLED_BLACK -> Color.argb(42, 0, 0, 0)
-                st.radixColorMode == RadixColorMode.HDR_BOOST -> Color.argb(16, 255, 255, 255)
-                else -> Color.TRANSPARENT
-            }
-            eyeFilterView?.setBackgroundColor(filterColor)
-            runCatching { wm.updateViewLayout(eyeFilterView, p) }
-        }
-
-        // FPS HUD
         fpsHudView?.let { tv ->
             tv.visibility = if (st.overlayFpsHudEnabled) View.VISIBLE else View.GONE
             val nat = st.telemetry.nativeFps.roundToInt()
@@ -602,26 +468,10 @@ class OverlayService : Service() {
             tv.text = if (st.telemetry.isRunning) {
                 "NAT $nat | GEN $gen FPS • ${lat}ms"
             } else {
-                "NEXFRAME STANDBY • ${st.fpsMultiplier.targetFps} FPS"
+                "NEXFRAME • ${st.fpsMultiplier.targetFps} FPS"
             }
         }
 
-        // Crosshair
-        crosshairView?.let { cv ->
-            cv.visibility = if (st.crosshairEnabled) View.VISIBLE else View.GONE
-            cv.styleIndex = st.crosshairStyle
-            cv.crosshairColor = st.crosshairColorHex
-            val px = dp(st.crosshairSizeDp)
-            crosshairParams?.let { cp ->
-                if (cp.width != px) {
-                    cp.width = px
-                    cp.height = px
-                    runCatching { wm.updateViewLayout(cv, cp) }
-                }
-            }
-        }
-
-        // Panel Controls sync + button highlights
         val nat = st.telemetry.nativeFps.roundToInt()
         val gen = st.telemetry.generatedFps.roundToInt()
         tvPanelEngineStatus?.text = if (st.telemetry.isRunning) {
@@ -635,33 +485,30 @@ class OverlayService : Service() {
         stylePill(btnPanelFps120, st.fpsMultiplier == FpsMultiplier.X2)
         stylePill(btnPanelFps144, st.fpsMultiplier == FpsMultiplier.X3)
 
-        btnPanelFilter?.text = "Filter: ${st.radixColorMode.label}"
-        stylePill(btnPanelFilter, st.radixColorMode != RadixColorMode.OFF)
-        btnPanelCrosshair?.text = if (st.crosshairEnabled) "Crosshair: ON" else "Crosshair: OFF"
-        stylePill(btnPanelCrosshair, st.crosshairEnabled)
-        btnPanelHud?.text = if (st.overlayFpsHudEnabled) "FPS HUD: ON" else "FPS HUD: OFF"
-        stylePill(btnPanelHud, st.overlayFpsHudEnabled)
-        btnPanelProof?.text = if (st.proofModeEnabled) "Proof Tint: ON" else "Proof Tint: OFF"
+        btnPanelPacing?.text = if (st.framePacingEnabled) "Pacing: ON" else "Pacing: OFF"
+        stylePill(btnPanelPacing, st.framePacingEnabled)
+        btnPanelLowLat?.text = if (st.lowLatencyMode) "Low Lat: ON" else "Low Lat: OFF"
+        stylePill(btnPanelLowLat, st.lowLatencyMode)
+        btnPanelProof?.text = if (st.proofModeEnabled) "Proof: ON" else "Proof: OFF"
         stylePill(btnPanelProof, st.proofModeEnabled)
-        btnPanelRecord?.text = if (st.isRecording) "Stop Rec" else "Record"
-        stylePill(btnPanelRecord, st.isRecording)
+        btnPanelHud?.text = if (st.overlayFpsHudEnabled) "HUD: ON" else "HUD: OFF"
+        stylePill(btnPanelHud, st.overlayFpsHudEnabled)
     }
 
     private fun removeAllViews() {
-        listOf(bubbleView, panelView, fpsHudView, crosshairView, framePresenterView, eyeFilterView).forEach { v ->
+        listOf(bubbleView, panelView, fpsHudView, framePresenterView).forEach { v ->
             if (v != null) runCatching { wm.removeView(v) }
         }
         bubbleView = null
         panelView = null
         fpsHudView = null
-        crosshairView = null
         framePresenterView = null
-        eyeFilterView = null
     }
 
     override fun onDestroy() {
         scope.cancel()
         removeAllViews()
+        NexframeRepository.update { it.copy(overlayActive = false) }
         super.onDestroy()
     }
 
