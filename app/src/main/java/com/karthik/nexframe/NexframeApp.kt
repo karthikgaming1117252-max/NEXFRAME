@@ -12,6 +12,7 @@ class NexframeApp : Application() {
     companion object {
         const val CHANNEL_ENGINE = "nexframe_engine_channel"
         const val CHANNEL_OVERLAY = "nexframe_overlay_channel"
+        const val CHANNEL_VOICE = "nexframe_voice_channel"
     }
 
     override fun onCreate() {
@@ -25,7 +26,7 @@ class NexframeApp : Application() {
             val neonSupported = info.getOrElse(1) { 0 } == 1
             val backend = info.getOrElse(2) { 0 }
             val backendLabel = when (backend) {
-                2 -> "Vulkan + NEON"
+                2 -> "Vulkan Compute + NEON"
                 1 -> "OpenGL ES Fallback"
                 else -> if (neonSupported) "CPU NEON SIMD" else "CPU Portable"
             }
@@ -51,17 +52,25 @@ class NexframeApp : Application() {
                 "NEXFRAME Frame Engine",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Real-time frame generation service"
+                description = "Real-time frame interpolation & screen recording"
             }
             val overlayChannel = NotificationChannel(
                 CHANNEL_OVERLAY,
-                "NEXFRAME FPS Overlay",
+                "NEXFRAME Gaming Overlay",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Floating FPS HUD and frame presenter"
+                description = "Floating control bubble, crosshair and FPS HUD"
+            }
+            val voiceChannel = NotificationChannel(
+                CHANNEL_VOICE,
+                "NEXFRAME Voice Engine",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Real-time voice changer and game audio enhancer"
             }
             nm.createNotificationChannel(engineChannel)
             nm.createNotificationChannel(overlayChannel)
+            nm.createNotificationChannel(voiceChannel)
         }
     }
 }

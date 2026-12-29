@@ -143,11 +143,11 @@ fun HomeScreen(state: NexframeUiState) {
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = if (state.telemetry.isRunning) {
-                        "ACTIVE • ${state.telemetry.activeBackendLabel}"
+                        "ACTIVE • ${state.telemetry.sceneModeLabel}"
                     } else if (!state.permissions.overlayGranted) {
                         "Tap to grant Display Over Other Apps permission"
                     } else {
-                        "Tap to start ${state.fpsMultiplier.targetFps} FPS Frame Generation"
+                        "Zero-Ghosting Optical Flow Warping • ${state.fpsMultiplier.targetFps} FPS"
                     },
                     color = Color.White.copy(alpha = 0.88f),
                     fontSize = 11.sp
@@ -162,11 +162,11 @@ fun HomeScreen(state: NexframeUiState) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("REAL-TIME FPS METER", color = NexCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                Text("REAL-TIME FPS TELEMETRY", color = NexCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 Text(
-                    text = if (state.telemetry.isRunning) "LIVE" else "OFF",
+                    text = if (state.telemetry.isRunning) state.telemetry.sceneModeLabel else "STANDBY",
                     color = if (state.telemetry.isRunning) NexGreen else NexTextSecondary,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -190,7 +190,7 @@ fun HomeScreen(state: NexframeUiState) {
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 FpsMetricBox(
-                    label = "PIPELINE",
+                    label = "WARP TIME",
                     value = "${String.format("%.1f", state.telemetry.inputLatencyMs)}ms",
                     accent = NexPurple,
                     modifier = Modifier.weight(1f)
@@ -199,7 +199,7 @@ fun HomeScreen(state: NexframeUiState) {
         }
 
         // Big FPS Mode Selector Cards: 60 / 120 / 144
-        SectionHeader("FRAME GENERATION TARGET", "Select output multiplier")
+        SectionHeader("FRAME GENERATION MODE", "One-tap instant apply")
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FpsMultiplier.entries.forEach { mode ->
                 val selected = state.fpsMultiplier == mode
@@ -214,7 +214,7 @@ fun HomeScreen(state: NexframeUiState) {
                     ) {
                         Column {
                             Text(
-                                text = "${mode.label} Mode • ${mode.targetFps} FPS",
+                                text = "${mode.label} Mode • ${mode.targetFps} FPS Target",
                                 color = if (selected) NexCyan else NexTextPrimary,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold
@@ -246,13 +246,13 @@ fun HomeScreen(state: NexframeUiState) {
             }
         }
 
-        // Minimal Frame Generation Controls (nothing auto-enabled)
+        // Anti-Ghosting & Verification Toggles
         GlassCard {
-            SectionHeader("FRAME OVERLAY CONTROLS", "All switches stay OFF unless you enable them")
+            SectionHeader("QUICK CONTROLS", "Motion-compensated warping & proof tools")
             Spacer(modifier = Modifier.height(6.dp))
             PremiumToggleRow(
-                title = "Floating Overlay & FPS HUD",
-                subtitle = "Shows minimal NAT/GEN FPS pill and quick bubble over games",
+                title = "Floating Overlay Bubble",
+                subtitle = "Control panel, FPS HUD, Before/After & Crosshair over any game",
                 checked = state.overlayActive,
                 onCheckedChange = { enable ->
                     if (enable) {
@@ -267,13 +267,31 @@ fun HomeScreen(state: NexframeUiState) {
                 }
             )
             PremiumToggleRow(
-                title = "Proof Mode (Cyan Tint Test)",
-                subtitle = "Tints ONLY generated frames cyan to prove real interpolation",
+                title = "Proof Mode (Light Green Tint)",
+                subtitle = "Tints ONLY generated warped frames light green to verify single sharp image",
                 checked = state.proofModeEnabled,
                 onCheckedChange = { v -> NexframeRepository.update { it.copy(proofModeEnabled = v) } }
             )
+            PremiumToggleRow(
+                title = "Ghosting Test Mode (Motion Vectors)",
+                subtitle = "Shows live optical flow motion vector arrows over game",
+                checked = state.ghostingTestVectorsEnabled,
+                onCheckedChange = { v -> NexframeRepository.update { it.copy(ghostingTestVectorsEnabled = v) } }
+            )
+            PremiumToggleRow(
+                title = "Frame Pacing Engine",
+                subtitle = "VSYNC-locked 8.33ms / 6.94ms pacing & staleness rejection",
+                checked = state.framePacingEnabled,
+                onCheckedChange = { v -> NexframeRepository.update { it.copy(framePacingEnabled = v) } }
+            )
+            PremiumToggleRow(
+                title = "Low Latency Mode",
+                subtitle = "2-frame buffer only, zero queuing delay",
+                checked = state.lowLatencyMode,
+                onCheckedChange = { v -> NexframeRepository.update { it.copy(lowLatencyMode = v) } }
+            )
         }
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 

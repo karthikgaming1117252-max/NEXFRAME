@@ -6,9 +6,11 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -34,7 +36,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         BoosterEngine.refreshPermissions(this)
-        BoosterEngine.sampleRamStats(this)
+        BoosterEngine.sampleDeviceStats(this)
 
         setContent {
             NexframeTheme {
@@ -51,7 +53,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         BoosterEngine.refreshPermissions(this)
-        BoosterEngine.sampleRamStats(this)
+        BoosterEngine.sampleDeviceStats(this)
     }
 }
 
@@ -60,13 +62,13 @@ class MainActivity : ComponentActivity() {
 private fun NexframeMainShell() {
     val context = LocalContext.current
     val state by NexframeRepository.state.collectAsState()
-    val tabs = listOf("Frames", "Smoothness", "RAM Clear", "Settings")
+    val tabs = listOf("Home", "Engine", "Radix", "Voice", "Booster", "Games", "Settings")
     val pagerState = rememberPagerState(pageCount = { tabs.size })
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         while (true) {
-            BoosterEngine.sampleRamStats(context)
+            BoosterEngine.sampleDeviceStats(context)
             BoosterEngine.refreshPermissions(context)
             delay(2000L)
         }
@@ -79,27 +81,25 @@ private fun NexframeMainShell() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(NexSurface)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 tabs.forEachIndexed { index, title ->
                     val selected = pagerState.currentPage == index
                     Box(
                         modifier = Modifier
-                            .weight(1f)
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (selected) NexAccentGradient else SolidColor(NexSurfaceElevated))
                             .clickable { scope.launch { pagerState.animateScrollToPage(index) } }
-                            .padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = title,
                             color = if (selected) Color.White else NexTextSecondary,
                             fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                         )
                     }
                 }
@@ -115,8 +115,11 @@ private fun NexframeMainShell() {
         ) { page ->
             when (page) {
                 0 -> HomeScreen(state)
-                1 -> SmoothnessScreen(state)
-                2 -> RamCleanerScreen(state)
+                1 -> EngineScreen(state)
+                2 -> RadixScreen(state)
+                3 -> VoiceScreen(state)
+                4 -> BoosterScreen(state)
+                5 -> GamesScreen(state)
                 else -> SettingsScreen(state)
             }
         }

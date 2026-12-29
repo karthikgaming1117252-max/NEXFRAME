@@ -18,12 +18,11 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.egl.EGLContext
 import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.egl.EGLSurface
+import kotlin.math.max
 
 /**
- * Translucent TextureView backed by a dedicated EGL / OpenGL ES 2.0 thread.
- * Unlike GLSurfaceView (which uses a SurfaceView hole-punch that can turn black inside
- * TYPE_APPLICATION_OVERLAY on MIUI/OneUI/ColorOS), TextureView composites cleanly with
- * true alpha transparency over any game on Android 8 through Android 17.
+ * Translucent TextureView backed by EGL10 OpenGL ES 2.0 thread locked to Choreographer VSYNC.
+ * Enforces strict frame staleness guard so outdated frames are never presented over newer real frames.
  */
 class FramePresenterView(context: Context) : TextureView(context),
     TextureView.SurfaceTextureListener,
@@ -61,9 +60,8 @@ class FramePresenterView(context: Context) : TextureView(context),
     override fun doFrame(frameTimeNanos: Long) {
         if (!attached) return
         val st = NexframeRepository.state.value
-        if ((st.telemetry.isRunning && st.fpsMultiplier.factor > 1) ||
-            FramePresentationBus.isCurrentlyShowingInterpolated
-        ) {
+        val active = st.telemetry.isRunning && !st.beforeAfterBypass && !FramePresentationBus.skipCurrentFrame
+        if (active || FramePresentationBus.isCurrentlyShowingInterpolated) {
             renderThread?.requestRender()
         }
         Choreographer.getInstance().postFrameCallback(this)
@@ -122,6 +120,7 @@ class FramePresenterView(context: Context) : TextureView(context),
         private var lastRenderedSeq = 0L
         private var subSlotIndex = 0
         private var phaseShowInterpolated = false
+        private var wasCleared = true
 
         private val quadBuffer: FloatBuffer = ByteBuffer.allocateDirect(16 * 4)
             .order(ByteOrder.nativeOrder())
@@ -177,8 +176,10 @@ class FramePresenterView(context: Context) : TextureView(context),
                     renderPending = false
                 }
                 if (!running) break
-                drawFrame()
-                egl?.eglSwapBuffers(eglDisplay, eglSurface)
+                val swapped = drawFrame()
+                if (swapped) {
+                    egl?.eglSwapBuffers(eglDisplay, eglSurface)
+                }
             }
 
             releaseGl()
@@ -200,7 +201,7 @@ class FramePresenterView(context: Context) : TextureView(context),
                 EGL10.EGL_GREEN_SIZE, 8,
                 EGL10.EGL_BLUE_SIZE, 8,
                 EGL10.EGL_ALPHA_SIZE, 8,
-                EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
+                EGL10.EGL_RENDERABLE_TYPE, 4,
                 EGL10.EGL_NONE
             )
             val configs = arrayOfNulls<EGLConfig>(1)
@@ -263,19 +264,19 @@ class FramePresenterView(context: Context) : TextureView(context),
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         }
 
-        private fun drawFrame() {
+        private fun drawFrame(): Boolean {
             GLES20.glViewport(0, 0, viewW, viewH)
             val st = NexframeRepository.state.value
             val nowNs = SystemClock.elapsedRealtimeNanos()
-            val frameFresh = (nowNs - FramePresentationBus.lastFrameGeneratedNs) < 80_000_000L
-            val multiplier = st.fpsMultiplier.factor
+            val maxStaleNs = max(12_000_000L, (FramePresentationBus.expectedFrameIntervalNs * 0.90f).toLong())
+            val frameFresh = (nowNs - FramePresentationBus.lastFrameCapturedNs) <= maxStaleNs
 
-            if (!st.telemetry.isRunning || multiplier <= 1 || !frameFresh) {
-                clearToTransparent()
-                return
+            if (!st.telemetry.isRunning || st.beforeAfterBypass || FramePresentationBus.skipCurrentFrame || !frameFresh) {
+                return clearIfNeeded()
             }
 
             val seq = FramePresentationBus.sequenceId.get()
+            val slotCount = FramePresentationBus.lastSlotCount.coerceIn(1, 2)
             if (seq != lastRenderedSeq) {
                 lastRenderedSeq = seq
                 subSlotIndex = 0
@@ -283,24 +284,21 @@ class FramePresenterView(context: Context) : TextureView(context),
             } else {
                 if (phaseShowInterpolated) {
                     subSlotIndex++
-                    if (subSlotIndex >= (multiplier - 1)) {
+                    if (subSlotIndex >= slotCount) {
                         phaseShowInterpolated = false
                     }
                 } else {
-                    clearToTransparent()
-                    return
+                    return clearIfNeeded()
                 }
             }
 
             if (!phaseShowInterpolated) {
-                clearToTransparent()
-                return
+                return clearIfNeeded()
             }
 
             val (w, h) = FramePresentationBus.getDimensions()
             if (w <= 0 || h <= 0) {
-                clearToTransparent()
-                return
+                return clearIfNeeded()
             }
 
             if (texW != w || texH != h || uploadBuf == null) {
@@ -314,13 +312,12 @@ class FramePresenterView(context: Context) : TextureView(context),
                 )
             }
 
-            val buf = uploadBuf ?: return
+            val buf = uploadBuf ?: return clearIfNeeded()
             if (!FramePresentationBus.copyLatestForRender(subSlotIndex, buf, w, h)) {
-                clearToTransparent()
-                return
+                return clearIfNeeded()
             }
 
-            FramePresentationBus.lastSelfPresentStartNs = nowNs
+            wasCleared = false
             FramePresentationBus.isCurrentlyShowingInterpolated = true
             FramePresentationBus.presentedInterpolatedCount.incrementAndGet()
 
@@ -349,19 +346,23 @@ class FramePresenterView(context: Context) : TextureView(context),
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-            // Stamp tiny 6x6 self-tag at left-middle border so entire-screen MediaProjection skips self-draw
+            // Stamp invisible 4x4 self-tag at left-middle edge so entire-screen MediaProjection skips self-draw
             GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
-            GLES20.glScissor(0, (viewH / 2) - 3, 6, 6)
+            GLES20.glScissor(0, (viewH / 2) - 2, 4, 4)
             GLES20.glClearColor(18f / 255f, 165f / 255f, 201f / 255f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+            return true
         }
 
-        private fun clearToTransparent() {
+        private fun clearIfNeeded(): Boolean {
             FramePresentationBus.isCurrentlyShowingInterpolated = false
+            if (wasCleared) return false
+            wasCleared = true
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             GLES20.glClearColor(0f, 0f, 0f, 0f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            return true
         }
 
         private fun compileShader(type: Int, src: String): Int {

@@ -10,6 +10,8 @@ add_library(
     nexframe_types.h
     optical_flow.cpp
     frame_interpolation.cpp
+    radix_upscale.cpp
+    voice_changer.cpp
     native_bridge.cpp
 )
 
@@ -24,12 +26,14 @@ endif()
 
 find_library(log-lib log)
 find_library(android-lib android)
+find_library(jnigraphics-lib jnigraphics)
 find_library(vulkan-lib vulkan)
 
 target_link_libraries(
     nexframe_engine
     ${log-lib}
     ${android-lib}
+    ${jnigraphics-lib}
     dl
 )
 

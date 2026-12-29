@@ -5,8 +5,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Lock-free double-buffered bridge between FrameEngine (NDK worker) and
- * FramePresenterView (OpenGL ES vsync presentation surface).
+ * Zero-queue double-buffer bus between FrameEngine (2-frame NDK worker) and
+ * FramePresenterView (Choreographer VSYNC TextureView) + VectorOverlayView.
  */
 object FramePresentationBus {
     private val lock = Any()
@@ -15,14 +15,23 @@ object FramePresentationBus {
     private var width = 0
     private var height = 0
 
-    // Sequence incremented whenever a new interpolated frame set is ready
     val sequenceId = AtomicLong(0L)
+    @Volatile var lastFrameCapturedNs: Long = 0L
     @Volatile var lastFrameGeneratedNs: Long = 0L
-    @Volatile var lastSelfPresentStartNs: Long = 0L
+    @Volatile var expectedFrameIntervalNs: Long = 16_666_667L
+    @Volatile var lastSlotCount: Int = 1
+    @Volatile var skipCurrentFrame: Boolean = false
     @Volatile var isCurrentlyShowingInterpolated: Boolean = false
 
-    // Count of real interpolated frames physically drawn to the OpenGL overlay
+    // Real count of interpolated frames drawn on screen (read by telemetry)
     val presentedInterpolatedCount = AtomicInteger(0)
+
+    // Motion vectors for Ghosting Test Mode arrows
+    private val vecLock = Any()
+    private var latestVectors: ShortArray = ShortArray(0)
+    private var latestVecCount: Int = 0
+    private var vecCols: Int = 0
+    private var vecRows: Int = 0
 
     fun ensureSize(w: Int, h: Int) {
         synchronized(lock) {
@@ -41,7 +50,9 @@ object FramePresentationBus {
         srcB: ByteBuffer?,
         w: Int,
         h: Int,
-        generatedNs: Long
+        capturedNs: Long,
+        generatedNs: Long,
+        nativeIntervalNs: Long
     ) {
         ensureSize(w, h)
         synchronized(lock) {
@@ -58,16 +69,27 @@ object FramePresentationBus {
                     dst.put(srcB)
                     dst.rewind()
                 }
+                lastSlotCount = 2
+            } else {
+                lastSlotCount = 1
             }
+            skipCurrentFrame = false
+            lastFrameCapturedNs = capturedNs
             lastFrameGeneratedNs = generatedNs
+            expectedFrameIntervalNs = nativeIntervalNs.coerceIn(6_000_000L, 66_000_000L)
             sequenceId.incrementAndGet()
         }
     }
 
+    fun publishSkip() {
+        skipCurrentFrame = true
+        isCurrentlyShowingInterpolated = false
+    }
+
     fun copyLatestForRender(slotIndex: Int, target: ByteBuffer, expectedW: Int, expectedH: Int): Boolean {
         synchronized(lock) {
-            if (width != expectedW || height != expectedH) return false
-            val src = (if (slotIndex == 1 && frameB != null) frameB else frameA) ?: return false
+            if (skipCurrentFrame || width != expectedW || height != expectedH) return false
+            val src = (if (slotIndex == 1 && lastSlotCount == 2 && frameB != null) frameB else frameA) ?: return false
             if (target.capacity() < src.capacity()) return false
             src.rewind()
             target.clear()
@@ -80,12 +102,37 @@ object FramePresentationBus {
 
     fun getDimensions(): Pair<Int, Int> = synchronized(lock) { width to height }
 
+    fun publishVectors(arr: ShortArray, count: Int, cols: Int, rows: Int) {
+        synchronized(vecLock) {
+            if (latestVectors.size < count * 3) {
+                latestVectors = ShortArray(count * 3)
+            }
+            System.arraycopy(arr, 0, latestVectors, 0, count * 3)
+            latestVecCount = count
+            vecCols = cols
+            vecRows = rows
+        }
+    }
+
+    fun readVectors(outCopy: ShortArray): Triple<Int, Int, Int> {
+        synchronized(vecLock) {
+            val n = minOf(latestVecCount, outCopy.size / 3)
+            if (n > 0) System.arraycopy(latestVectors, 0, outCopy, 0, n * 3)
+            return Triple(n, vecCols, vecRows)
+        }
+    }
+
     fun reset() {
         synchronized(lock) {
             sequenceId.set(0L)
+            lastFrameCapturedNs = 0L
             lastFrameGeneratedNs = 0L
+            skipCurrentFrame = true
             isCurrentlyShowingInterpolated = false
             presentedInterpolatedCount.set(0)
+        }
+        synchronized(vecLock) {
+            latestVecCount = 0
         }
     }
 }

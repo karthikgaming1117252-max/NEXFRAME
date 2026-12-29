@@ -13,19 +13,24 @@ object NativeBridge {
     external fun nativeInit(): IntArray
 
     /**
-     * Returns [flowElapsedMs, activeMotionBlocks]
+     * Returns [flowMs, skipReason (0=OK,1=STATIC,2=SCENE_CUT,3=FAST_TURN), avgMotionPx, cols, rows]
      */
-    external fun nativeComputeFlowOnly(
+    external fun nativeAnalyzeFlow(
         prevDirectBuffer: ByteBuffer,
         currDirectBuffer: ByteBuffer,
         width: Int,
         height: Int,
         strideBytes: Int,
-        blockSize: Int,
-        searchRadius: Int
+        ghostProtectionLevel: Int,
+        lowLatencyMode: Boolean
     ): FloatArray
 
-    external fun nativeInterpolateCached(
+    external fun nativeGetMotionVectors(
+        outArray: ShortArray,
+        maxEntries: Int
+    ): Int
+
+    external fun nativeWarpInterpolate(
         prevDirectBuffer: ByteBuffer,
         currDirectBuffer: ByteBuffer,
         outDirectBuffer: ByteBuffer,
@@ -33,7 +38,51 @@ object NativeBridge {
         height: Int,
         strideBytes: Int,
         alpha: Float,
+        ghostProtectionLevel: Int,
         proofModeTint: Boolean,
-        proofColorRgb: Int
+        proofColorRgb: Int,
+        aiUpscale: Boolean,
+        antiAliasing: Boolean,
+        textureBoost: Boolean,
+        colorMode: Int,
+        motionBlur: Float,
+        sharpness: Float,
+        saturation: Float,
+        contrast: Float,
+        gamma: Float,
+        eyeProtection: Float,
+        nightMode: Boolean
     ): Float
+
+    external fun nativeApplyRadixOnly(
+        frameDirectBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        aiUpscale: Boolean,
+        antiAliasing: Boolean,
+        textureBoost: Boolean,
+        colorMode: Int,
+        motionBlur: Float,
+        sharpness: Float,
+        saturation: Float,
+        contrast: Float,
+        gamma: Float,
+        eyeProtection: Float,
+        nightMode: Boolean
+    ): Float
+
+    external fun nativeSetVoiceConfig(
+        preset: Int,
+        pitch: Float,
+        speed: Float,
+        echo: Float,
+        bass: Float,
+        sampleRate: Int
+    )
+
+    external fun nativeProcessVoicePcm16(
+        pcmBuffer: ShortArray,
+        length: Int
+    )
 }
