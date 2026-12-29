@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nexframe_black">#FF000000</color>
+    <color name="nexframe_surface">#FF0B0B10</color>
+    <color name="nexframe_purple">#FF8B5CF6</color>
+    <color name="nexframe_cyan">#FF06B6D4</color>
+</resources>
