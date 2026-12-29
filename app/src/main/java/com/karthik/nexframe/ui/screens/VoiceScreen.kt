@@ -1,5 +1,6 @@
 package com.karthik.nexframe.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.karthik.nexframe.audio.VoiceEngineService
+import com.karthik.nexframe.booster.BoosterEngine
 import com.karthik.nexframe.state.*
 import com.karthik.nexframe.ui.components.*
 import com.karthik.nexframe.ui.theme.*
@@ -32,6 +34,15 @@ import java.util.UUID
 fun VoiceScreen(state: NexframeUiState) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
+
+    val micLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        BoosterEngine.refreshPermissions(context)
+        if (granted) {
+            VoiceEngineService.startVoice(context)
+        }
+    }
 
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -74,11 +85,19 @@ fun VoiceScreen(state: NexframeUiState) {
             SectionHeader("IN-GAME VOICE CHANGER", "Real-time pitch & formant shift")
             Spacer(modifier = Modifier.height(10.dp))
             GradientActionButton(
-                text = if (state.voiceChangerActive) "STOP VOICE CHANGER" else "START VOICE CHANGER",
+                text = if (state.voiceChangerActive) {
+                    "STOP VOICE CHANGER"
+                } else if (!state.permissions.micGranted) {
+                    "GRANT MIC & START VOICE CHANGER"
+                } else {
+                    "START VOICE CHANGER"
+                },
                 isActive = state.voiceChangerActive,
                 onClick = {
                     if (state.voiceChangerActive) {
                         VoiceEngineService.stopVoice(context)
+                    } else if (!state.permissions.micGranted) {
+                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     } else {
                         VoiceEngineService.startVoice(context)
                     }

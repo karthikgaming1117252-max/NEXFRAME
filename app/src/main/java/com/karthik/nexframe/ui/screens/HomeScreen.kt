@@ -1,5 +1,9 @@
 package com.karthik.nexframe.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +41,18 @@ import kotlin.math.roundToInt
 fun HomeScreen(state: NexframeUiState) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
+
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        BoosterEngine.refreshPermissions(context)
+        if (!state.permissions.overlayGranted) {
+            BoosterEngine.openOverlayPermissionSettings(context)
+        } else {
+            if (!state.overlayActive) OverlayService.start(context)
+            MediaProjectionRequestActivity.launch(context)
+        }
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseScale by infiniteTransition.animateFloat(
@@ -103,7 +119,14 @@ fun HomeScreen(state: NexframeUiState) {
                     if (state.telemetry.isRunning) {
                         FrameEngineService.stop(context)
                     } else {
-                        MediaProjectionRequestActivity.launch(context)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !state.permissions.notificationsGranted) {
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else if (!state.permissions.overlayGranted) {
+                            BoosterEngine.openOverlayPermissionSettings(context)
+                        } else {
+                            if (!state.overlayActive) OverlayService.start(context)
+                            MediaProjectionRequestActivity.launch(context)
+                        }
                     }
                 }
                 .padding(vertical = 18.dp),
@@ -121,10 +144,12 @@ fun HomeScreen(state: NexframeUiState) {
                 Text(
                     text = if (state.telemetry.isRunning) {
                         "ACTIVE • ${state.telemetry.activeBackendLabel}"
+                    } else if (!state.permissions.overlayGranted) {
+                        "Tap to grant Overlay permission first"
                     } else {
-                        "Tap to launch real-time ${state.fpsMultiplier.targetFps} FPS Frame Generation"
+                        "Starts OpenGL Overlay + ${state.fpsMultiplier.targetFps} FPS Generation"
                     },
-                    color = Color.White.copy(alpha = 0.85f),
+                    color = Color.White.copy(alpha = 0.88f),
                     fontSize = 11.sp
                 )
             }
@@ -171,6 +196,13 @@ fun HomeScreen(state: NexframeUiState) {
                     modifier = Modifier.weight(1f)
                 )
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "NEXFRAME interpolates & renders extra frames onto the 120/144Hz OpenGL overlay. In-game FPS counters only read the game's own engine; use Proof Mode below to verify cyan-tinted generated frames live.",
+                color = NexTextSecondary,
+                fontSize = 10.sp,
+                lineHeight = 14.sp
+            )
         }
 
         // Big FPS Mode Selector Cards: 60 / 120 / 144 with glow when selected
@@ -226,7 +258,7 @@ fun HomeScreen(state: NexframeUiState) {
             Spacer(modifier = Modifier.height(6.dp))
             PremiumToggleRow(
                 title = "Floating Overlay Bubble",
-                subtitle = "Control panel, FPS HUD & crosshair over any game",
+                subtitle = "Control panel, FPS HUD, OpenGL presenter & crosshair over any game",
                 checked = state.overlayActive,
                 onCheckedChange = { enable ->
                     if (enable) {

@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -32,6 +33,7 @@ import com.karthik.nexframe.engine.FrameEngineService
 import com.karthik.nexframe.engine.MediaProjectionRequestActivity
 import com.karthik.nexframe.state.FpsMultiplier
 import com.karthik.nexframe.state.NexframeRepository
+import com.karthik.nexframe.state.NexframeUiState
 import com.karthik.nexframe.state.RadixColorMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +74,9 @@ class OverlayService : Service() {
 
     private lateinit var wm: WindowManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var framePresenterView: FramePresenterView? = null
+    private var framePresenterParams: WindowManager.LayoutParams? = null
 
     private var bubbleView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -186,11 +191,30 @@ class OverlayService : Service() {
         TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics
     ).roundToInt()
 
+    private fun findBestRefreshModeId(targetFps: Int): Int {
+        return try {
+            @Suppress("DEPRECATION")
+            val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display ?: wm.defaultDisplay
+            } else {
+                wm.defaultDisplay
+            }
+            val modes = display?.supportedModes ?: return 0
+            // Pick highest refresh rate mode >= targetFps, or max supported refresh rate
+            val best = modes.filter { it.refreshRate >= targetFps - 5 }
+                .minByOrNull { it.refreshRate }
+                ?: modes.maxByOrNull { it.refreshRate }
+            best?.modeId ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupOverlays() {
         if (bubbleView != null) return
 
-        // 1. Eye Protection / Night Mode / Brightness Lock full-screen non-touchable overlay
+        // 1. Eye Protection / Night Mode / Radix Color Tint / Brightness Lock overlay
         eyeFilterView = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
         }
@@ -205,7 +229,24 @@ class OverlayService : Service() {
         )
         wm.addView(eyeFilterView, eyeFilterParams)
 
-        // 2. Centered Crosshair non-touchable overlay
+        // 2. OpenGL ES 2.0 Frame Presentation Surface (draws real interpolated frames + unlocks 120/144Hz panel)
+        framePresenterView = FramePresenterView(this)
+        framePresenterParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            val bestMode = findBestRefreshModeId(NexframeRepository.state.value.fpsMultiplier.targetFps)
+            if (bestMode != 0) preferredDisplayModeId = bestMode
+        }
+        wm.addView(framePresenterView, framePresenterParams)
+
+        // 3. Centered Crosshair non-touchable overlay
         crosshairView = CrosshairView(this)
         val chSize = dp(NexframeRepository.state.value.crosshairSizeDp)
         crosshairParams = WindowManager.LayoutParams(
@@ -221,7 +262,7 @@ class OverlayService : Service() {
         }
         wm.addView(crosshairView, crosshairParams)
 
-        // 3. Draggable FPS Meter HUD
+        // 4. FPS Meter HUD
         fpsHudView = TextView(this).apply {
             text = "NAT 0 | GEN 0 FPS"
             textSize = 11f
@@ -229,7 +270,7 @@ class OverlayService : Service() {
             setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xCC0D0D16.toInt(), 0xCC121222.toInt())
+                intArrayOf(0xDD0D0D16.toInt(), 0xDD121222.toInt())
             ).apply {
                 cornerRadius = dp(12f).toFloat()
                 setStroke(dp(1f), 0xFF06B6D4.toInt())
@@ -250,7 +291,7 @@ class OverlayService : Service() {
         }
         wm.addView(fpsHudView, fpsHudParams)
 
-        // 4. Floating Draggable Bubble
+        // 5. Floating Draggable Bubble
         val bubbleText = TextView(this).apply {
             text = "NX"
             textSize = 14f
@@ -313,7 +354,7 @@ class OverlayService : Service() {
         bubbleView = bubbleText
         wm.addView(bubbleText, bubbleParams)
 
-        // 5. Build Expandable Control Panel (initially GONE)
+        // 6. Expandable Control Panel
         buildControlPanel()
     }
 
@@ -359,7 +400,6 @@ class OverlayService : Service() {
         }
         root.addView(tvPanelEngineStatus)
 
-        // Start / Stop Engine
         btnPanelEngineToggle = makePillButton("START FRAME ENGINE") {
             val running = NexframeRepository.state.value.telemetry.isRunning
             if (running) {
@@ -370,7 +410,6 @@ class OverlayService : Service() {
         }
         root.addView(btnPanelEngineToggle)
 
-        // FPS Mode Row (60 / 120 / 144)
         val fpsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8f), 0, dp(4f))
@@ -389,7 +428,6 @@ class OverlayService : Service() {
         fpsRow.addView(btnPanelFps144)
         root.addView(fpsRow)
 
-        // Quick Toggles Row 1: Filter + Crosshair
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4f), 0, dp(4f))
@@ -407,7 +445,6 @@ class OverlayService : Service() {
         row1.addView(btnPanelCrosshair)
         root.addView(row1)
 
-        // Quick Toggles Row 2: FPS HUD + Proof Mode
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4f), 0, dp(4f))
@@ -424,7 +461,6 @@ class OverlayService : Service() {
         row2.addView(btnPanelProof)
         root.addView(row2)
 
-        // Quick Actions Row 3: Screenshot + Record
         val row3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4f), 0, dp(6f))
@@ -439,48 +475,39 @@ class OverlayService : Service() {
         row3.addView(btnPanelRecord)
         root.addView(row3)
 
-        // Opacity Slider
         root.addView(makeLabel("Overlay Opacity"))
         root.addView(SeekBar(this).apply {
             max = 80
             progress = ((NexframeRepository.state.value.overlayOpacity - 0.2f) * 100f).roundToInt().coerceIn(0, 80)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        NexframeRepository.update { it.copy(overlayOpacity = 0.2f + p / 100f) }
-                    }
+                    if (fromUser) NexframeRepository.update { it.copy(overlayOpacity = 0.2f + p / 100f) }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         })
 
-        // Scale / Resize Slider
         root.addView(makeLabel("Overlay Size"))
         root.addView(SeekBar(this).apply {
             max = 60
             progress = ((NexframeRepository.state.value.overlayScale - 0.7f) * 100f).roundToInt().coerceIn(0, 60)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        NexframeRepository.update { it.copy(overlayScale = 0.7f + p / 100f) }
-                    }
+                    if (fromUser) NexframeRepository.update { it.copy(overlayScale = 0.7f + p / 100f) }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         })
 
-        // Brightness / Night Dim Slider
         root.addView(makeLabel("Eye Filter / Dim"))
         root.addView(SeekBar(this).apply {
             max = 100
             progress = NexframeRepository.state.value.eyeProtectionLevel.roundToInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        NexframeRepository.update { it.copy(eyeProtectionLevel = p.toFloat()) }
-                    }
+                    if (fromUser) NexframeRepository.update { it.copy(eyeProtectionLevel = p.toFloat()) }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
@@ -517,12 +544,16 @@ class OverlayService : Service() {
         isAllCaps = false
         setTextColor(Color.WHITE)
         setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-        background = GradientDrawable().apply {
-            setColor(0xFF1A1A28.toInt())
-            cornerRadius = dp(10f).toFloat()
-            setStroke(dp(1f), 0xFF334155.toInt())
-        }
+        stylePill(this, active = false)
         setOnClickListener { onClick() }
+    }
+
+    private fun stylePill(btn: Button?, active: Boolean) {
+        btn?.background = GradientDrawable().apply {
+            setColor(if (active) 0xFF6D28D9.toInt() else 0xFF1A1A28.toInt())
+            cornerRadius = dp(10f).toFloat()
+            setStroke(dp(1f), if (active) 0xFF06B6D4.toInt() else 0xFF334155.toInt())
+        }
     }
 
     private fun togglePanel() {
@@ -530,19 +561,35 @@ class OverlayService : Service() {
         panelView?.visibility = if (panelOpen) View.VISIBLE else View.GONE
     }
 
-    private fun updateLiveOverlays(st: com.karthik.nexframe.state.NexframeUiState) {
-        // Bubble & Panel Opacity + Scale
+    private fun updateLiveOverlays(st: NexframeUiState) {
         bubbleView?.alpha = st.overlayOpacity
         panelView?.alpha = st.overlayOpacity
         panelView?.scaleX = st.overlayScale
         panelView?.scaleY = st.overlayScale
 
-        // Brightness Lock window attribute
+        // Unlock display refresh rate (120Hz / 144Hz) + Surface frame rate
+        framePresenterView?.updateTargetFps(st.fpsMultiplier.targetFps.toFloat())
+        framePresenterParams?.let { fp ->
+            val bestMode = findBestRefreshModeId(st.fpsMultiplier.targetFps)
+            if (bestMode != 0 && fp.preferredDisplayModeId != bestMode) {
+                fp.preferredDisplayModeId = bestMode
+                runCatching { wm.updateViewLayout(framePresenterView, fp) }
+            }
+        }
+
+        // Brightness Lock + Eye Protection + Night Mode + Radix Ambient Color Filter
         eyeFilterParams?.let { p ->
             p.screenBrightness = if (st.brightnessLockEnabled) 1.0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
             val eyeAlpha = ((st.eyeProtectionLevel / 100f) * 95f).roundToInt() + (if (st.nightModeEnabled) 55 else 0)
-            val clampedAlpha = eyeAlpha.coerceIn(0, 160)
-            eyeFilterView?.setBackgroundColor(Color.argb(clampedAlpha, 255, 165, 60))
+            val filterColor = when {
+                eyeAlpha > 5 -> Color.argb(eyeAlpha.coerceIn(0, 160), 255, 165, 60)
+                st.radixColorMode == RadixColorMode.VIVID -> Color.argb(18, 139, 92, 246)
+                st.radixColorMode == RadixColorMode.COLORFUL -> Color.argb(18, 6, 182, 212)
+                st.radixColorMode == RadixColorMode.AMOLED_BLACK -> Color.argb(42, 0, 0, 0)
+                st.radixColorMode == RadixColorMode.HDR_BOOST -> Color.argb(16, 255, 255, 255)
+                else -> Color.TRANSPARENT
+            }
+            eyeFilterView?.setBackgroundColor(filterColor)
             runCatching { wm.updateViewLayout(eyeFilterView, p) }
         }
 
@@ -574,7 +621,7 @@ class OverlayService : Service() {
             }
         }
 
-        // Panel Controls sync
+        // Panel Controls sync + button highlights
         val nat = st.telemetry.nativeFps.roundToInt()
         val gen = st.telemetry.generatedFps.roundToInt()
         tvPanelEngineStatus?.text = if (st.telemetry.isRunning) {
@@ -583,21 +630,32 @@ class OverlayService : Service() {
             "STANDBY • Target ${st.fpsMultiplier.targetFps} FPS"
         }
         btnPanelEngineToggle?.text = if (st.telemetry.isRunning) "STOP FRAME ENGINE" else "START FRAME ENGINE"
+        stylePill(btnPanelEngineToggle, st.telemetry.isRunning)
+        stylePill(btnPanelFps60, st.fpsMultiplier == FpsMultiplier.X1)
+        stylePill(btnPanelFps120, st.fpsMultiplier == FpsMultiplier.X2)
+        stylePill(btnPanelFps144, st.fpsMultiplier == FpsMultiplier.X3)
+
         btnPanelFilter?.text = "Filter: ${st.radixColorMode.label}"
+        stylePill(btnPanelFilter, st.radixColorMode != RadixColorMode.OFF)
         btnPanelCrosshair?.text = if (st.crosshairEnabled) "Crosshair: ON" else "Crosshair: OFF"
+        stylePill(btnPanelCrosshair, st.crosshairEnabled)
         btnPanelHud?.text = if (st.overlayFpsHudEnabled) "FPS HUD: ON" else "FPS HUD: OFF"
+        stylePill(btnPanelHud, st.overlayFpsHudEnabled)
         btnPanelProof?.text = if (st.proofModeEnabled) "Proof Tint: ON" else "Proof Tint: OFF"
+        stylePill(btnPanelProof, st.proofModeEnabled)
         btnPanelRecord?.text = if (st.isRecording) "Stop Rec" else "Record"
+        stylePill(btnPanelRecord, st.isRecording)
     }
 
     private fun removeAllViews() {
-        listOf(bubbleView, panelView, fpsHudView, crosshairView, eyeFilterView).forEach { v ->
+        listOf(bubbleView, panelView, fpsHudView, crosshairView, framePresenterView, eyeFilterView).forEach { v ->
             if (v != null) runCatching { wm.removeView(v) }
         }
         bubbleView = null
         panelView = null
         fpsHudView = null
         crosshairView = null
+        framePresenterView = null
         eyeFilterView = null
     }
 

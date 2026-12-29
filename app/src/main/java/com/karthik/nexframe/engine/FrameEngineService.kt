@@ -10,10 +10,12 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.karthik.nexframe.MainActivity
 import com.karthik.nexframe.NexframeApp
 import com.karthik.nexframe.R
+import com.karthik.nexframe.overlay.OverlayService
 import com.karthik.nexframe.state.NexframeRepository
 
 class FrameEngineService : Service() {
@@ -75,6 +77,10 @@ class FrameEngineService : Service() {
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     val projection = mpm.getMediaProjection(resultCode, data)
                     if (projection != null) {
+                        // Automatically launch overlay presentation + HUD if permission granted
+                        if (Settings.canDrawOverlays(this) && !NexframeRepository.state.value.overlayActive) {
+                            OverlayService.start(this)
+                        }
                         frameEngine?.start(projection)
                         NexframeRepository.updatePermissions(
                             NexframeRepository.state.value.permissions.copy(mediaProjectionGranted = true)

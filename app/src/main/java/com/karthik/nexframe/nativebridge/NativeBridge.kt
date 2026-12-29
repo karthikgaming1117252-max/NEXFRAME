@@ -12,6 +12,28 @@ object NativeBridge {
      */
     external fun nativeInit(): IntArray
 
+    external fun nativeComputeFlowOnly(
+        prevDirectBuffer: ByteBuffer,
+        currDirectBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        blockSize: Int,
+        searchRadius: Int
+    ): Float
+
+    external fun nativeInterpolateCached(
+        prevDirectBuffer: ByteBuffer,
+        currDirectBuffer: ByteBuffer,
+        outDirectBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        alpha: Float,
+        proofModeTint: Boolean,
+        proofColorRgb: Int
+    ): Float
+
     external fun nativeProcessFramePair(
         prevDirectBuffer: ByteBuffer,
         currDirectBuffer: ByteBuffer,
